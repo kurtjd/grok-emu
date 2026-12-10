@@ -1,4 +1,6 @@
 target/
+**/*.bin
+**/_FileInformation.txt
 **/roms/
 **/disks/
 **/single-step-tests/
