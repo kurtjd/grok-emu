@@ -1,5 +1,6 @@
 use crate::audio::{self, CpalAudio, Machine};
 use crate::binary::{BinaryLoadAction, BinaryLoadDialog};
+use crate::cli::StartupBinary;
 use crate::gui::{self, CardKind, ScreenAspect, SerialConfig, SerialPortSource, UiAction};
 use crate::input;
 use crate::serial::StdSerialPort;
@@ -78,9 +79,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (audio, audio_stream, audio_muted, speed) = audio::init_audio();
-
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        binary: Option<StartupBinary>,
+    ) -> Result<Self, String> {
         // Default layout: Language Card in slot 0, Disk II controller in slot 6.
         let mut slots = [None; 8];
         slots[0] = Some(CardKind::LanguageCard);
@@ -91,9 +93,13 @@ impl App {
         let disk_images: [Option<StoredDisk>; 8] = std::array::from_fn(|_| None);
 
         let serial = SerialConfig::default();
-        let apple2 = build_machine(&slots, &serial, &disk_images);
+        let mut apple2 = build_machine(&slots, &serial, &disk_images);
+        if let Some(binary) = binary {
+            binary.load_and_reset(&mut apple2)?;
+        }
+        let (audio, audio_stream, audio_muted, speed) = audio::init_audio();
 
-        App {
+        Ok(App {
             apple2,
             display: Display::new(&cc.egui_ctx),
             next_frame: Instant::now(),
@@ -110,7 +116,7 @@ impl App {
             was_fullscreen: false,
             fullscreen_entered_at: None,
             _audio_stream: audio_stream,
-        }
+        })
     }
 
     /// Simulate turning the Apple II off and back on: tear down the running
@@ -392,7 +398,7 @@ fn build_machine(
             insert_disk_bytes(card, &image.data, image.format);
         }
     }
-    apple2.init();
+    apple2.reset();
     apple2
 }
 

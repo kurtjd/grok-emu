@@ -1,12 +1,15 @@
 mod app;
 mod audio;
 mod binary;
+mod cli;
 mod gui;
 mod input;
 mod serial;
 mod video;
 
 use app::App;
+use clap::Parser;
+use cli::Cli;
 use eframe::egui;
 use grok_apple2_core::settings;
 
@@ -15,6 +18,9 @@ const TITLE: &str = "Apple ][ - Grok the Planet!";
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
 fn main() -> eframe::Result {
+    let binary = Cli::parse()
+        .read_binary()
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -28,6 +34,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, binary)?))),
     )
 }
