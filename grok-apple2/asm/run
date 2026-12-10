@@ -1,0 +1,102 @@
+# AI slop lol
+#
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+	printf 'Usage: %s SOURCE\n' "${0##*/}"
+	printf 'Reads the load/entry address from ORG and the binary output path from DSK.\n'
+}
+
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+	usage
+	exit 0
+fi
+
+if (( $# != 1 )); then
+	usage >&2
+	exit 2
+fi
+
+if [[ ! -f $1 || ! -r $1 ]]; then
+	printf 'Cannot read source file: %s\n' "$1" >&2
+	exit 1
+fi
+
+command -v merlin32 >/dev/null 2>&1 || {
+	printf 'merlin32 is not on PATH.\n' >&2
+	exit 127
+}
+
+source_file=$(realpath -- "$1")
+source_dir=${source_file%/*}
+
+read_directive() {
+	awk -v directive="$1" '
+		{ sub(/\r$/, ""); sub(/;.*/, "") }
+		/^[[:space:]]*([*]|$)/ { next }
+		{
+			if (toupper($1) == directive) operand = 2
+			else if (toupper($2) == directive) operand = 3
+			else next
+			count++
+			if (NF != operand) invalid = 1
+			value = $operand
+		}
+		END {
+			if (count != 1 || invalid) exit 1
+			print value
+		}
+	' "$source_file"
+}
+
+origin=$(read_directive ORG) || {
+	printf 'Expected exactly one ORG directive with a literal address in %s.\n' "$source_file" >&2
+	exit 2
+}
+binary=$(read_directive DSK) || {
+	printf 'Expected exactly one DSK directive with an output path in %s.\n' "$source_file" >&2
+	exit 2
+}
+
+if [[ $origin =~ ^\$([[:xdigit:]]{1,4})$ ]]; then
+	address=$((16#${BASH_REMATCH[1]}))
+elif [[ $origin =~ ^[0-9]{1,5}$ ]]; then
+	address=$((10#$origin))
+elif [[ $origin =~ ^%([01](_?[01]){0,15})$ ]]; then
+	digits=${BASH_REMATCH[1]//_/}
+	address=$((2#$digits))
+else
+	printf 'Unsupported ORG value: %s. Use a 16-bit hexadecimal, decimal, or binary literal.\n' "$origin" >&2
+	exit 2
+fi
+
+if (( address >= 0xC000 )); then
+	printf "ORG address must be in main RAM (\$0000-\$BFFF).\n" >&2
+	exit 2
+fi
+
+if [[ $binary != /* ]]; then
+	binary=$source_dir/$binary
+fi
+
+if [[ $binary -ef $source_file ]]; then
+	printf 'Binary output must not overwrite the source file.\n' >&2
+	exit 2
+fi
+
+script_file=$(realpath -- "${BASH_SOURCE[0]}")
+script_dir=${script_file%/*}
+
+build_marker=$(mktemp)
+trap 'rm -f -- "$build_marker"' EXIT
+
+merlin32 "$source_dir" "$source_file"
+
+if [[ ! -s $binary || ! $binary -nt $build_marker ]]; then
+	printf 'Merlin32 did not produce a fresh binary at the DSK path: %s.\n' "$binary" >&2
+	exit 1
+fi
+
+rm -f -- "$build_marker"
+exec cargo run --release --manifest-path "$script_dir/../frontend/Cargo.toml" -- --binary "$binary" --address "$address"
