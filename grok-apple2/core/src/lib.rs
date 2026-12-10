@@ -114,12 +114,17 @@ impl<'a> Apple2<'a> {
         self.ram.load(addr as usize, &data[4..])
     }
 
+    /// Reset the Apple II+ and begin executing at the specified address (if any) from the last call
+    /// to [`Self::reset_at`].
     pub fn reset(&mut self) {
         self.cpu.reset(&mut self.bus);
     }
 
-    pub fn init(&mut self) {
-        self.reset();
+    /// Reset the Apple II+ and begin executing at the specified address (if any).
+    ///
+    /// If not specified, the CPU will fetch the reset vector address from the typical location in ROM.
+    pub fn reset_at(&mut self, addr: Option<u16>) {
+        self.cpu.reset_at(&mut self.bus, addr);
     }
 
     pub fn run_frame(&mut self) -> Frame<'_> {

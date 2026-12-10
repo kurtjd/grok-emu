@@ -15,6 +15,7 @@ eframe = { version = "0.35", default-features = false, features = [
     "accesskit",
 ] }
 cpal = "0.16"
+clap = { version = "4", features = ["derive"] }
 serialport = "4"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
