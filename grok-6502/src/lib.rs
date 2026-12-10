@@ -83,6 +83,9 @@ struct Internal {
 
     // Instruction register to hold the current opcode being executed
     ir: &'static opcodes::Opcode,
+
+    // Holds the last set reset address
+    rstaddr: Option<u16>,
 }
 
 impl Default for Internal {
@@ -91,6 +94,7 @@ impl Default for Internal {
             scratch: [0; 2],
             scratch2: [0; 2],
             ir: &opcodes::OPCODES[0],
+            rstaddr: None,
         }
     }
 }
@@ -128,6 +132,8 @@ impl Cpu {
     ///
     /// This is also called automatically if the RES pin on the bus transitions from
     /// the active state to inactive state.
+    ///
+    /// This will jump to the last set address via [`Self::reset_at`].
     pub fn reset(&mut self, bus: &mut dyn Bus) {
         self.state = State::Reset;
         self.hcycle = 0;
@@ -136,6 +142,14 @@ impl Cpu {
         self.registers.p = StatusFlags::E | StatusFlags::I;
 
         bus.set_sync(false);
+    }
+
+    /// Similar to [`Self::reset`], but specifies an address to jump to upon reset.
+    ///
+    /// If not specified, the CPU will fetch the reset vector from the typical location in ROM.
+    pub fn reset_at(&mut self, bus: &mut dyn Bus, addr: Option<u16>) {
+        self.registers.internal.rstaddr = addr;
+        self.reset(bus);
     }
 
     /// Put the CPU in the [`State::Halt`] state, which will cause it to do nothing every tick.
@@ -203,7 +217,12 @@ impl Cpu {
                 13 => bus.start_read(RESET_VECTOR + 1),
                 14 => {
                     self.registers.internal.scratch[1] = bus.data();
-                    self.registers.pc = u16::from_le_bytes(self.registers.internal.scratch);
+                    // If reset requested a specific address, discard the reset vector and jump
+                    self.registers.pc = self
+                        .registers
+                        .internal
+                        .rstaddr
+                        .unwrap_or(u16::from_le_bytes(self.registers.internal.scratch));
                     self.state = State::Run;
                     self.end_instruction();
                 }
