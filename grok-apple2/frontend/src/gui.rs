@@ -1,10 +1,10 @@
 use eframe::egui;
 
 /// The number of peripheral slots exposed by the emulator.
-const NUM_SLOTS: usize = 8;
+pub(crate) const NUM_SLOTS: usize = 8;
 
-/// A peripheral card the user can insert into a slot from the toolbar.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A peripheral card selectable from the toolbar or command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardKind {
     LanguageCard,
     Serial,

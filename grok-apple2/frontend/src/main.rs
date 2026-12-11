@@ -18,7 +18,9 @@ const TITLE: &str = "Apple ][ - Grok the Planet!";
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
 fn main() -> eframe::Result {
-    let binary = Cli::parse()
+    let cli = Cli::parse();
+    let (slots, serial) = cli.peripherals().unwrap_or_else(|error| error.exit());
+    let binary = cli
         .read_binary()
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
     let options = eframe::NativeOptions {
@@ -34,6 +36,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, binary)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, binary, slots, serial)?))),
     )
 }

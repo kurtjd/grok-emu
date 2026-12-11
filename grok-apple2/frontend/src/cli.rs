@@ -1,31 +1,133 @@
-use clap::Parser;
+use crate::gui::{CardKind, NUM_SLOTS, SerialConfig, SerialPortSource};
+use clap::{ArgGroup, CommandFactory, Parser, error::ErrorKind};
 use grok_apple2_core::Apple2;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(name = "grok-apple2", version, about = "Apple II emulator")]
+#[command(group(ArgGroup::new("binary").args(["load", "run"])))]
 pub struct Cli {
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Load a binary and follow normal ROM startup; defaults to DOS 3.3 header format"
+    )]
+    load: Option<PathBuf>,
     #[arg(
         long,
         value_name = "FILE",
         help = "Load and execute a binary at startup; defaults to DOS 3.3 header format"
     )]
-    binary: Option<PathBuf>,
+    run: Option<PathBuf>,
     #[arg(long, value_name = "ADDRESS", requires = "binary", value_parser = parse_address,
-        help = "Load the entire file as a raw binary and execute at this address (decimal, 0xHEX, or $HEX)")]
+        help = "Load the entire file as a raw binary at this address (decimal, 0xHEX, or $HEX); --run also executes there")]
     address: Option<u16>,
+    #[arg(
+        long,
+        value_name = "NUMBER=CARD",
+        value_parser = parse_slot,
+        help = "Override a slot (0-7): none, language, disk2, or ssc. Repeat for different slots; defaults: 0=language, 6=disk2"
+    )]
+    slot: Vec<SlotAssignment>,
+    #[arg(
+        long,
+        value_name = "PTY|PATH",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        help = "Serial source for SSC cards: 'pty' or an existing device path; required with --slot NUMBER=ssc"
+    )]
+    serial_port: Option<String>,
 }
 
 impl Cli {
+    pub fn peripherals(
+        &self,
+    ) -> Result<([Option<CardKind>; NUM_SLOTS], SerialConfig), clap::Error> {
+        let mut slots = [None; NUM_SLOTS];
+        slots[0] = Some(CardKind::LanguageCard);
+        slots[6] = Some(CardKind::DiskController);
+        let mut assigned = [false; NUM_SLOTS];
+        for assignment in &self.slot {
+            if assigned[assignment.slot] {
+                return Err(Self::command().error(
+                    ErrorKind::ArgumentConflict,
+                    format!("slot {} was assigned more than once", assignment.slot),
+                ));
+            }
+            assigned[assignment.slot] = true;
+            slots[assignment.slot] = assignment.card;
+        }
+
+        let mut serial = SerialConfig::default();
+        match (&self.serial_port, slots.contains(&Some(CardKind::Serial))) {
+            (Some(port), true) => {
+                serial.source = if port == "pty" {
+                    SerialPortSource::Pty
+                } else {
+                    serial.path_input = port.clone();
+                    SerialPortSource::Path(port.clone())
+                };
+            }
+            (None, true) => {
+                return Err(Self::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--serial-port <PTY|PATH> is required with an SSC slot",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(Self::command().error(
+                    ErrorKind::ArgumentConflict,
+                    "--serial-port requires an SSC slot (--slot NUMBER=ssc)",
+                ));
+            }
+            (None, false) => {}
+        }
+        Ok((slots, serial))
+    }
+
     pub fn read_binary(self) -> Result<Option<StartupBinary>, String> {
-        self.binary
+        let run = self.run.is_some();
+        self.run
+            .or(self.load)
             .map(|path| {
                 let data = std::fs::read(&path)
                     .map_err(|error| format!("Unable to read {}: {error}", path.display()))?;
-                StartupBinary::new(path, data, self.address)
+                StartupBinary::new(path, data, self.address, run)
             })
             .transpose()
     }
+}
+
+#[derive(Clone, Debug)]
+struct SlotAssignment {
+    slot: usize,
+    card: Option<CardKind>,
+}
+
+fn parse_slot(text: &str) -> Result<SlotAssignment, String> {
+    let (slot, card) = text
+        .split_once('=')
+        .ok_or("expected NUMBER=CARD, for example 6=none or 2=ssc")?;
+    let slot = match slot.parse::<usize>() {
+        Ok(slot) if slot < NUM_SLOTS => slot,
+        _ => {
+            return Err(format!(
+                "slot number must be between 0 and {}",
+                NUM_SLOTS - 1
+            ));
+        }
+    };
+    let card = match card {
+        "none" => None,
+        "language" => Some(CardKind::LanguageCard),
+        "disk2" => Some(CardKind::DiskController),
+        "ssc" => Some(CardKind::Serial),
+        _ => {
+            return Err(format!(
+                "unknown card '{card}'; expected none, language, disk2, or ssc"
+            ));
+        }
+    };
+    Ok(SlotAssignment { slot, card })
 }
 
 pub struct StartupBinary {
@@ -33,10 +135,11 @@ pub struct StartupBinary {
     data: Vec<u8>,
     address: u16,
     dos33: bool,
+    run: bool,
 }
 
 impl StartupBinary {
-    fn new(path: PathBuf, data: Vec<u8>, address: Option<u16>) -> Result<Self, String> {
+    fn new(path: PathBuf, data: Vec<u8>, address: Option<u16>, run: bool) -> Result<Self, String> {
         let dos33 = address.is_none();
         let address = match address {
             Some(address) => address,
@@ -62,6 +165,7 @@ impl StartupBinary {
             data,
             address,
             dos33,
+            run,
         })
     }
 
@@ -72,7 +176,7 @@ impl StartupBinary {
             machine.load_ram_direct(usize::from(self.address), &self.data)
         };
         result.map_err(|_| format!("Unable to load {} into main RAM", self.path.display()))?;
-        machine.reset_at(Some(self.address));
+        machine.reset_at(self.run.then_some(self.address));
         Ok(())
     }
 }
@@ -98,51 +202,185 @@ mod tests {
     #[test]
     fn cli_without_binary_preserves_normal_startup() {
         let args = Cli::try_parse_from(["grok-apple2"]).unwrap();
+        let (slots, _) = args.peripherals().unwrap();
+        let mut expected = [None; NUM_SLOTS];
+        expected[0] = Some(CardKind::LanguageCard);
+        expected[6] = Some(CardKind::DiskController);
+        assert_eq!(slots, expected);
         assert!(args.read_binary().unwrap().is_none());
     }
 
     #[test]
-    fn cli_accepts_decimal_and_hex_addresses() {
-        for address in ["768", "0x300", "0X0300", "$0300"] {
-            let args =
-                Cli::try_parse_from(["grok-apple2", "--binary", "test.bin", "--address", address])
-                    .unwrap();
-            assert_eq!(args.address, Some(0x0300));
+    fn cli_slot_overrides_preserve_other_slots_and_compose_with_binary_flags() {
+        for flag in ["--load", "--run"] {
+            let args = Cli::try_parse_from([
+                "grok-apple2",
+                "--slot",
+                "6=none",
+                "--slot",
+                "5=disk2",
+                flag,
+                "game.bin",
+                "--address",
+                "$0800",
+            ])
+            .unwrap();
+            let (slots, _) = args.peripherals().unwrap();
+            let mut expected = [None; NUM_SLOTS];
+            expected[0] = Some(CardKind::LanguageCard);
+            expected[5] = Some(CardKind::DiskController);
+            assert_eq!(slots, expected);
+            assert_eq!(args.address, Some(0x0800));
+            assert_eq!(args.run.is_some(), flag == "--run");
         }
-        let args = Cli::try_parse_from(["grok-apple2", "--binary", "test.bin"]).unwrap();
-        assert_eq!(args.address, None);
+    }
+
+    #[test]
+    fn cli_slots_can_be_emptied_or_replaced_at_both_boundaries() {
+        let args = Cli::try_parse_from([
+            "grok-apple2",
+            "--slot",
+            "0=none",
+            "--slot",
+            "6=language",
+            "--slot",
+            "7=disk2",
+        ])
+        .unwrap();
+        let (slots, _) = args.peripherals().unwrap();
+        let mut expected = [None; NUM_SLOTS];
+        expected[6] = Some(CardKind::LanguageCard);
+        expected[7] = Some(CardKind::DiskController);
+        assert_eq!(slots, expected);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_and_duplicate_slot_assignments() {
+        for assignment in [
+            "6",
+            "=disk2",
+            "-1=none",
+            "8=none",
+            "x=none",
+            "6=",
+            "6=unknown",
+        ] {
+            assert!(
+                Cli::try_parse_from(["grok-apple2", "--slot", assignment]).is_err(),
+                "{assignment}"
+            );
+        }
+        for duplicate in ["6=none", "06=disk2"] {
+            let args =
+                Cli::try_parse_from(["grok-apple2", "--slot", "6=none", "--slot", duplicate])
+                    .unwrap();
+            let error = args.peripherals().err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            assert!(
+                error
+                    .to_string()
+                    .contains("slot 6 was assigned more than once")
+            );
+        }
+    }
+
+    #[test]
+    fn cli_ssc_requires_an_explicit_port_and_rejects_unused_ports() {
+        let args = Cli::try_parse_from(["grok-apple2", "--slot", "2=ssc"]).unwrap();
+        let error = args.peripherals().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--serial-port"));
+
+        let args = Cli::try_parse_from(["grok-apple2", "--serial-port", "pty"]).unwrap();
+        assert_eq!(
+            args.peripherals().err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+        assert!(
+            Cli::try_parse_from(["grok-apple2", "--slot", "2=ssc", "--serial-port", ""]).is_err()
+        );
+    }
+
+    #[test]
+    fn cli_ssc_accepts_pty_and_device_paths_and_populates_menu_settings() {
+        for port in ["pty", "/dev/ttyUSB0"] {
+            let args =
+                Cli::try_parse_from(["grok-apple2", "--slot", "6=ssc", "--serial-port", port])
+                    .unwrap();
+            let (slots, serial) = args.peripherals().unwrap();
+            let mut expected = [None; NUM_SLOTS];
+            expected[0] = Some(CardKind::LanguageCard);
+            expected[6] = Some(CardKind::Serial);
+            assert_eq!(slots, expected);
+            if port == "pty" {
+                assert!(matches!(serial.source, SerialPortSource::Pty));
+                assert!(serial.path_input.is_empty());
+            } else {
+                assert!(matches!(serial.source, SerialPortSource::Path(ref path) if path == port));
+                assert_eq!(serial.path_input, port);
+            }
+        }
+    }
+
+    #[test]
+    fn cli_accepts_decimal_and_hex_addresses() {
+        for flag in ["--load", "--run"] {
+            for address in ["768", "0x300", "0X0300", "$0300"] {
+                let args =
+                    Cli::try_parse_from(["grok-apple2", flag, "test.bin", "--address", address])
+                        .unwrap();
+                assert_eq!(args.address, Some(0x0300));
+                assert_eq!(args.run.is_some(), flag == "--run");
+                assert_eq!(args.load.is_some(), flag == "--load");
+            }
+            let args = Cli::try_parse_from(["grok-apple2", flag, "test.bin"]).unwrap();
+            assert_eq!(args.address, None);
+        }
     }
 
     #[test]
     fn cli_rejects_missing_binary_and_invalid_addresses() {
         assert!(Cli::try_parse_from(["grok-apple2", "--address", "768"]).is_err());
-        assert!(Cli::try_parse_from(["grok-apple2", "--binary"]).is_err());
-        for address in ["", "-1", "65536", "0x10000", "$", "xyz"] {
-            assert!(
-                Cli::try_parse_from(["grok-apple2", "--binary", "test.bin", "--address", address,])
-                    .is_err()
-            );
+        assert!(Cli::try_parse_from(["grok-apple2", "--binary", "test.bin"]).is_err());
+        assert!(
+            Cli::try_parse_from(["grok-apple2", "--load", "one.bin", "--run", "two.bin"]).is_err()
+        );
+        for flag in ["--load", "--run"] {
+            assert!(Cli::try_parse_from(["grok-apple2", flag]).is_err());
+            for address in ["", "-1", "65536", "0x10000", "$", "xyz"] {
+                assert!(
+                    Cli::try_parse_from(["grok-apple2", flag, "test.bin", "--address", address])
+                        .is_err()
+                );
+            }
         }
     }
 
     #[test]
     fn cli_rejects_empty_truncated_and_out_of_bounds_binaries() {
         for data in [vec![], vec![0], vec![0, 3], vec![0, 3, 1], vec![0, 3, 0, 0]] {
-            assert!(StartupBinary::new("test.bin".into(), data, None).is_err());
+            assert!(StartupBinary::new("test.bin".into(), data, None, true).is_err());
         }
-        assert!(StartupBinary::new("test.bin".into(), vec![], Some(0x300)).is_err());
-        assert!(StartupBinary::new("test.bin".into(), vec![0x60], Some(0xBFFF)).is_ok());
-        assert!(StartupBinary::new("test.bin".into(), vec![0x60; 2], Some(0xBFFF)).is_err());
-        assert!(StartupBinary::new("test.bin".into(), vec![0x60], Some(0xC000)).is_err());
-        assert!(StartupBinary::new("test.bin".into(), vec![0xFF, 0xBF, 1, 0, 0x60], None).is_ok());
+        assert!(StartupBinary::new("test.bin".into(), vec![], Some(0x300), true).is_err());
+        assert!(StartupBinary::new("test.bin".into(), vec![0x60], Some(0xBFFF), true).is_ok());
+        assert!(StartupBinary::new("test.bin".into(), vec![0x60; 2], Some(0xBFFF), true).is_err());
+        assert!(StartupBinary::new("test.bin".into(), vec![0x60], Some(0xC000), true).is_err());
         assert!(
-            StartupBinary::new("test.bin".into(), vec![0xFF, 0xBF, 2, 0, 0x60, 0x60], None)
-                .is_err()
+            StartupBinary::new("test.bin".into(), vec![0xFF, 0xBF, 1, 0, 0x60], None, true).is_ok()
+        );
+        assert!(
+            StartupBinary::new(
+                "test.bin".into(),
+                vec![0xFF, 0xBF, 2, 0, 0x60, 0x60],
+                None,
+                true
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn cli_binary_executes_after_startup_and_repeated_reset_in_both_formats() {
+    fn cli_run_executes_after_startup_and_repeated_reset_in_both_formats() {
         let mut rom = [0x02; 0x3000];
         rom[0x2FFC..0x2FFE].copy_from_slice(&0xD000_u16.to_le_bytes());
         let mut machine = Apple2::new(rom, [0; 0x800]);
@@ -162,6 +400,7 @@ mod tests {
                 "test.bin".into(),
                 data,
                 if dos33 { None } else { Some(0x300) },
+                true,
             )
             .unwrap();
             let mut machine = Apple2::new(rom, [0; 0x800]);
@@ -172,6 +411,43 @@ mod tests {
                 assert!(samples.iter().any(|sample| !*sample));
                 machine.reset();
             }
+        }
+    }
+
+    #[test]
+    fn cli_load_preserves_rom_startup_and_payload_across_resets_in_both_formats() {
+        let mut rom = [0x02; 0x3000];
+        rom[..6].copy_from_slice(&[0xAD, 0x30, 0xC0, 0x4C, 0x03, 0xD0]);
+        rom[0x2FFC..0x2FFE].copy_from_slice(&0xD000_u16.to_le_bytes());
+        let program = [0xAD, 0x30, 0xC0, 0x4C, 0x00, 0x03];
+
+        for dos33 in [false, true] {
+            let mut data = Vec::new();
+            if dos33 {
+                data.extend_from_slice(&[0x00, 0x03, 0x06, 0x00]);
+            }
+            data.extend_from_slice(&program);
+            let binary = StartupBinary::new(
+                "test.bin".into(),
+                data,
+                if dos33 { None } else { Some(0x300) },
+                false,
+            )
+            .unwrap();
+            let mut machine = Apple2::new(rom, [0; 0x800]);
+            machine.reset_at(Some(0x300));
+            binary.load_and_reset(&mut machine).unwrap();
+            for reset in 0..3 {
+                let samples = machine.run_frame().audio;
+                assert!(!samples.is_empty());
+                assert!(samples.iter().all(|sample| *sample == (reset % 2 == 0)));
+                machine.reset();
+            }
+
+            machine.reset_at(Some(0x300));
+            let samples = machine.run_frame().audio;
+            assert!(samples.iter().any(|sample| *sample));
+            assert!(samples.iter().any(|sample| !*sample));
         }
     }
 }

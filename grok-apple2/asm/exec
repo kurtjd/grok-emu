@@ -4,8 +4,11 @@
 set -euo pipefail
 
 usage() {
-	printf 'Usage: %s SOURCE\n' "${0##*/}"
+	printf 'Usage: %s {load|run} SOURCE\n' "${0##*/}"
+	printf '  load  Assemble and load the binary, then follow normal ROM startup.\n'
+	printf '  run   Assemble, load, and execute the binary at its ORG address.\n'
 	printf 'Reads the load/entry address from ORG and the binary output path from DSK.\n'
+	printf 'Both commands leave slot 6 empty (no disk controller).\n'
 }
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -13,10 +16,21 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 	exit 0
 fi
 
-if (( $# != 1 )); then
+if (( $# != 2 )); then
 	usage >&2
 	exit 2
 fi
+
+case $1 in
+	load) binary_flag=--load ;;
+	run) binary_flag=--run ;;
+	*)
+		printf 'Unknown subcommand: %s\n' "$1" >&2
+		usage >&2
+		exit 2
+		;;
+esac
+shift
 
 if [[ ! -f $1 || ! -r $1 ]]; then
 	printf 'Cannot read source file: %s\n' "$1" >&2
@@ -99,4 +113,4 @@ if [[ ! -s $binary || ! $binary -nt $build_marker ]]; then
 fi
 
 rm -f -- "$build_marker"
-exec cargo run --release --manifest-path "$script_dir/../frontend/Cargo.toml" -- --binary "$binary" --address "$address"
+exec cargo run --release --manifest-path "$script_dir/../frontend/Cargo.toml" -- "$binary_flag" "$binary" --address "$address" --slot 6=none
