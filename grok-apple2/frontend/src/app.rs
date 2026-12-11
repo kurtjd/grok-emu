@@ -82,17 +82,13 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         binary: Option<StartupBinary>,
+        slots: [Option<CardKind>; 8],
+        serial: SerialConfig,
     ) -> Result<Self, String> {
-        // Default layout: Language Card in slot 0, Disk II controller in slot 6.
-        let mut slots = [None; 8];
-        slots[0] = Some(CardKind::LanguageCard);
-        slots[6] = Some(CardKind::DiskController);
-
         // Disks are inserted at runtime through the Slots menu.
         let disk_names: [Option<String>; 8] = std::array::from_fn(|_| None);
         let disk_images: [Option<StoredDisk>; 8] = std::array::from_fn(|_| None);
 
-        let serial = SerialConfig::default();
         let mut apple2 = build_machine(&slots, &serial, &disk_images);
         if let Some(binary) = binary {
             binary.load_and_reset(&mut apple2)?;
