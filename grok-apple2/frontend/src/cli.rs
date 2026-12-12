@@ -385,7 +385,7 @@ mod tests {
         rom[0x2FFC..0x2FFE].copy_from_slice(&0xD000_u16.to_le_bytes());
         let mut machine = Apple2::new(rom, [0; 0x800]);
         machine.reset();
-        let silent = machine.run_frame().audio.to_vec();
+        let silent = machine.step_frame().audio.to_vec();
         assert!(!silent.is_empty());
         assert!(silent.iter().all(|sample| *sample == silent[0]));
 
@@ -406,7 +406,7 @@ mod tests {
             let mut machine = Apple2::new(rom, [0; 0x800]);
             binary.load_and_reset(&mut machine).unwrap();
             for _ in 0..3 {
-                let samples = machine.run_frame().audio;
+                let samples = machine.step_frame().audio;
                 assert!(samples.iter().any(|sample| *sample));
                 assert!(samples.iter().any(|sample| !*sample));
                 machine.reset();
@@ -438,14 +438,14 @@ mod tests {
             machine.reset_at(Some(0x300));
             binary.load_and_reset(&mut machine).unwrap();
             for reset in 0..3 {
-                let samples = machine.run_frame().audio;
+                let samples = machine.step_frame().audio;
                 assert!(!samples.is_empty());
                 assert!(samples.iter().all(|sample| *sample == (reset % 2 == 0)));
                 machine.reset();
             }
 
             machine.reset_at(Some(0x300));
-            let samples = machine.run_frame().audio;
+            let samples = machine.step_frame().audio;
             assert!(samples.iter().any(|sample| *sample));
             assert!(samples.iter().any(|sample| !*sample));
         }
