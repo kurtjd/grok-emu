@@ -186,7 +186,13 @@ impl<'a> Apple2<'a> {
         }
 
         self.tick();
-        self.cycle == 0
+
+        // If the frame is complete handle the flashing cursor and return true
+        let frame_complete = self.cycle == 0;
+        if frame_complete {
+            self.io.video.handle_flash();
+        }
+        frame_complete
     }
 
     fn render_frame(&mut self) -> Frame<'_> {
@@ -197,12 +203,34 @@ impl<'a> Apple2<'a> {
 
     /// Step the Apple II a single clock cycle.
     ///
-    /// If this results in a frame being completed, returns the `Frame` data.
-    pub fn step_cycle(&mut self) -> Option<Frame<'_>> {
-        if self.tick_frame() {
-            Some(self.render_frame())
-        } else {
-            None
+    /// Returns a partially updated `Frame`.
+    ///
+    /// Do **NOT** call this in a tight loop, as it will render a frame every cycle which is
+    /// extremely inefficient.
+    ///
+    /// For normal real-time operation, call [`Self::step_frame`] instead.
+    pub fn step_cycle(&mut self) -> Frame<'_> {
+        let _ = self.tick_frame();
+        self.render_frame()
+    }
+
+    /// Step the Apple II a single instruction (a variable number of clock cycles).
+    ///
+    /// If called mid-instruction (due to previous calls to [`Self::step_cycle`] for instance),
+    /// completes the current instruction.
+    ///
+    /// Returns a partially updated `Frame`.
+    ///
+    /// Do **NOT** call this in a tight loop, as it will render a frame every instruction which is
+    /// inefficient.
+    ///
+    /// For normal real-time operation, call [`Self::step_frame`] instead.
+    pub fn step_instruction(&mut self) -> Frame<'_> {
+        loop {
+            let _ = self.tick_frame();
+            if self.cpu.is_instruction_boundary() || self.cpu.state() == grok_6502::State::Halt {
+                return self.render_frame();
+            }
         }
     }
 

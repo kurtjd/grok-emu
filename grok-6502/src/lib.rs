@@ -256,6 +256,12 @@ impl Cpu {
         self.state
     }
 
+    /// Returns `true` if the CPU is currently at an instruction boundary
+    /// (as in, it has just completed the previous instruction and is about to start a new one).
+    pub fn is_instruction_boundary(&self) -> bool {
+        self.state == State::Run && self.hcycle == 0
+    }
+
     fn end_instruction(&mut self) {
         self.hcycle = 0;
     }

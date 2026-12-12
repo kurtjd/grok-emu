@@ -184,7 +184,6 @@ impl Video {
     }
 
     pub(crate) fn render(&mut self) -> &[u32] {
-        self.handle_flash();
         self.renderer.render(&self.frame.buf)
     }
 
@@ -286,7 +285,7 @@ impl Video {
         self.frame.latch_next(FrameByte::Lores(byte));
     }
 
-    fn handle_flash(&mut self) {
+    pub(crate) fn handle_flash(&mut self) {
         self.frame_count += 1;
         if self.frame_count >= FLASH_FRAMES {
             self.flash = !self.flash;
