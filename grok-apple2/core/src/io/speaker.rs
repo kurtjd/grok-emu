@@ -1,7 +1,7 @@
 use crate::settings;
 
 const CYCLES_PER_SAMPLE: u32 = settings::CPU_CLK_SPEED / settings::SAMPLE_RATE;
-const SAMPLES_PER_FRAME: usize = (settings::CYCLES_PER_FRAME / CYCLES_PER_SAMPLE) as usize;
+const SAMPLES_PER_FRAME: usize = (settings::CYCLES_PER_FRAME as u32 / CYCLES_PER_SAMPLE) as usize;
 
 pub(crate) struct Speaker {
     prev_polarity: bool,

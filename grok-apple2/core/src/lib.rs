@@ -2,6 +2,18 @@ pub mod io;
 mod memory;
 pub mod peripheral;
 
+macro_rules! vscan {
+    ($cycle:expr) => {
+        (($cycle) / video::HSCAN_MAX) % video::VSCAN_MAX
+    };
+}
+
+macro_rules! hscan {
+    ($cycle:expr) => {
+        ($cycle) % video::HSCAN_MAX
+    };
+}
+
 mod mem_map {
     pub const RAM: u16 = 0x0000;
 
@@ -39,7 +51,7 @@ pub mod settings {
     pub const DISP_HEIGHT: u32 = 192;
     pub const DISP_SCALE: u32 = 3;
     pub const SAMPLE_RATE: u32 = 44100;
-    pub const CYCLES_PER_FRAME: u32 = video::VSCAN_MAX as u32 * video::HSCAN_MAX as u32;
+    pub const CYCLES_PER_FRAME: u16 = video::VSCAN_MAX * video::HSCAN_MAX;
 }
 
 use grok_6502::Cpu;
@@ -63,6 +75,7 @@ pub struct Apple2<'a> {
     ram: Ram,
     io: Io,
     peripherals: Peripherals<'a>,
+    cycle: u16,
 }
 
 impl<'a> Apple2<'a> {
@@ -92,6 +105,7 @@ impl<'a> Apple2<'a> {
             ram,
             io,
             peripherals,
+            cycle: 0,
         }
     }
 
@@ -127,49 +141,80 @@ impl<'a> Apple2<'a> {
         self.cpu.reset_at(&mut self.bus, addr);
     }
 
-    pub fn run_frame(&mut self) -> Frame<'_> {
-        self.io.speaker.begin_frame();
+    fn tick(&mut self) {
+        // Maybe a sort of hackish way to emulate cycle stealing for video
+        // Basically in reality a memory access takes only one clock phase,
+        // so video can access memory on the first phase and then cpu on the next.
+        // But, we sort of have memory accesses take 2 phases in code because
+        // we need a chance for the memory module to see the bus activity between
+        // driving the address bus and reading the data bus.
+        //
+        // So: Tick the video twice, then tick cpu twice and handle all other updates there.
+        // It is safe to call `decode` here because video will only put RAM addresses on the bus.
+        self.io
+            .video
+            .tick(vscan!(self.cycle), hscan!(self.cycle), &mut self.bus);
+        self.decode();
+        self.io
+            .video
+            .tick(vscan!(self.cycle), hscan!(self.cycle), &mut self.bus);
 
-        // Tick the various components for this frame
-        for vscan in 0..video::VSCAN_MAX {
-            for hscan in 0..video::HSCAN_MAX {
-                // Maybe a sort of hackish way to emulate cycle stealing for video
-                // Basically in reality a memory access takes only one clock phase,
-                // so video can access memory on the first phase and then cpu on the next.
-                // But, we sort of have memory accesses take 2 phases in code because
-                // we need a chance for the memory module to see the bus activity between
-                // driving the address bus and reading the data bus.
-                //
-                // So: Tick the video twice, then tick cpu twice and handle all other updates there.
-                // It is safe to call `decode` here because video will only put RAM addresses on the bus.
-                self.io.video.tick(vscan, hscan, &mut self.bus);
-                self.decode();
-                self.io.video.tick(vscan, hscan, &mut self.bus);
+        // Tick the CPU one clock phase so it can announce address on the bus
+        self.cpu.tick(&mut self.bus);
 
-                // Tick the CPU one clock phase so it can announce address on the bus
-                self.cpu.tick(&mut self.bus);
+        // Then give peripherals a chance to react first in case they need to inhibit ROM
+        self.peripherals.tick(&mut self.bus);
 
-                // Then give peripherals a chance to react first in case they need to inhibit ROM
-                self.peripherals.tick(&mut self.bus);
+        // Update the speaker state
+        self.io.speaker.tick();
 
-                // Update the speaker state
-                self.io.speaker.tick();
+        // Update the bus state
+        self.bus.tick();
 
-                // Update the bus state
-                self.bus.tick();
+        // Then decode the address and dispatch to appropriate component
+        self.decode();
 
-                // Then decode the address and dispatch to appropriate component
-                self.decode();
+        // Then finally tick the CPU one more clock phase to react to the data bus
+        self.cpu.tick(&mut self.bus);
 
-                // Then finally tick the CPU one more clock phase to react to the data bus
-                self.cpu.tick(&mut self.bus);
-            }
+        self.cycle = (self.cycle + 1) % settings::CYCLES_PER_FRAME;
+    }
+
+    fn tick_frame(&mut self) -> bool {
+        if self.cycle == 0 {
+            self.io.speaker.begin_frame();
         }
 
-        // Return the frame video and audio samples
+        self.tick();
+        self.cycle == 0
+    }
+
+    fn render_frame(&mut self) -> Frame<'_> {
         let video = self.io.video.render();
         let audio = self.io.speaker.samples();
         Frame { video, audio }
+    }
+
+    /// Step the Apple II a single clock cycle.
+    ///
+    /// If this results in a frame being completed, returns the `Frame` data.
+    pub fn step_cycle(&mut self) -> Option<Frame<'_>> {
+        if self.tick_frame() {
+            Some(self.render_frame())
+        } else {
+            None
+        }
+    }
+
+    /// Step the Apple II a single frame (at most 17,030 clock cycles).
+    ///
+    /// If called mid-frame (due to previous calls to [`Self::step_cycle`] for instance),
+    /// completes the current frame.
+    ///
+    /// Returns the `Frame` data.
+    pub fn step_frame(&mut self) -> Frame<'_> {
+        while !self.tick_frame() {}
+        self.render_frame()
     }
 
     pub fn input(&mut self, char: u8, shift: bool, ctrl: bool) {

@@ -508,10 +508,10 @@ impl eframe::App for App {
             // each frame's audio so fast-forward stays pitched up; only the final
             // frame's video is drawn.
             for _ in 1..steps {
-                let frame = self.apple2.run_frame();
+                let frame = self.apple2.step_frame();
                 self.audio.push_samples(frame.audio);
             }
-            let frame = self.apple2.run_frame();
+            let frame = self.apple2.step_frame();
             self.audio.push_samples(frame.audio);
             self.display.update(frame.video);
 
