@@ -529,6 +529,19 @@ impl<S: SerialPort> SuperSerial<S> {
             dipsw2,
         }
     }
+
+    fn slot_rom_read(&self, addr: u16) -> Option<u8> {
+        // Note: The SSC maps its IO ROM space to the last page of extended ROM
+        self.rom.get((0x700 | (addr & 0xFF)) as usize).copied()
+    }
+
+    fn strobe_rom_read(&self, addr: u16) -> Option<u8> {
+        self.rom.get((addr & 0x7FF) as usize).copied()
+    }
+
+    fn reg_addr(addr: u16) -> u8 {
+        (addr & 0xF) as u8
+    }
 }
 
 impl<S: SerialPort + 'static> Peripheral for SuperSerial<S> {
@@ -541,7 +554,7 @@ impl<S: SerialPort + 'static> Peripheral for SuperSerial<S> {
     }
 
     fn device_select(&mut self, bus: &mut dyn Bus, _pins: &mut super::Pins) {
-        let (addr, rw) = ((bus.addr() & 0xF) as u8, bus.op());
+        let (addr, rw) = (Self::reg_addr(bus.addr()), bus.op());
 
         match (addr, rw) {
             (reg_addr::DIPSW1, Op::Read) => {
@@ -568,14 +581,44 @@ impl<S: SerialPort + 'static> Peripheral for SuperSerial<S> {
     }
 
     fn io_select(&mut self, bus: &mut dyn Bus, _pins: &mut super::Pins) {
-        // Note: The SSC maps its IO ROM space to the last page of extended ROM
-        let addr = 0x700 | (bus.addr() & 0xFF) as usize;
-        bus.set_data(self.rom[addr]);
+        bus.set_data(
+            self.slot_rom_read(bus.addr())
+                .expect("Will always be in bounds in normal execution"),
+        );
     }
 
     fn io_strobe(&mut self, bus: &mut dyn Bus, _pins: &mut super::Pins) {
-        let addr = (bus.addr() & 0x7FF) as usize;
-        bus.set_data(self.rom[addr]);
+        bus.set_data(
+            self.strobe_rom_read(bus.addr())
+                .expect("Will always be in bounds in normal execution"),
+        );
+    }
+
+    fn peek_rom(&self, addr: u16) -> Option<u8> {
+        self.slot_rom_read(addr)
+    }
+
+    fn peek_io(&self, addr: u16) -> Option<u8> {
+        match Self::reg_addr(addr) {
+            // Revisit: Need some refactoring to make these two readable immutably
+            reg_addr::DIPSW1 => None,
+            reg_addr::STATUS => None,
+
+            reg_addr::DIPSW2 => Some(self.dipsw2),
+            reg_addr::XDREG => Some(self.acia.rdreg),
+            reg_addr::COMMAND => Some(self.acia.command.into()),
+            reg_addr::CONTROL => Some(self.acia.control.into()),
+            _ => None,
+        }
+    }
+
+    fn peek_strobe(&self, addr: u16) -> Option<u8> {
+        self.strobe_rom_read(addr)
+    }
+
+    fn peek_inh(&self, _addr: u16) -> Option<u8> {
+        // SSC never inhibits ROM
+        None
     }
 }
 

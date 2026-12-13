@@ -15,7 +15,7 @@ enum AddressBase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryLoadAction {
     LoadDos33,
-    LoadDirect { address: usize },
+    LoadDirect { address: u16 },
     Cancel,
 }
 
@@ -70,7 +70,7 @@ impl BinaryLoadDialog {
                     ui.label("Load address");
                     self.data
                         .get(..4)
-                        .map(|header| usize::from(u16::from_le_bytes([header[0], header[1]])))
+                        .map(|header| u16::from_le_bytes([header[0], header[1]]))
                 }
                 BinaryFormat::Manual => {
                     let mut base = self.base;
@@ -154,7 +154,7 @@ impl BinaryLoadDialog {
         }
     }
 
-    fn address(&self) -> Result<usize, &'static str> {
+    fn address(&self) -> Result<u16, &'static str> {
         let text = self.address.trim();
         let (digits, radix, error) = match self.base {
             AddressBase::Decimal => (text, 10, "Invalid decimal address (0 to 65535)."),
@@ -167,9 +167,7 @@ impl BinaryLoadDialog {
                 "Invalid hexadecimal address ($0000 to $FFFF).",
             ),
         };
-        u16::from_str_radix(digits, radix)
-            .map(usize::from)
-            .map_err(|_| error)
+        u16::from_str_radix(digits, radix).map_err(|_| error)
     }
 
     fn set_base(&mut self, base: AddressBase) {

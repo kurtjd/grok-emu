@@ -14,4 +14,8 @@ impl Game {
             _ => (),
         }
     }
+
+    pub(crate) fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
 }

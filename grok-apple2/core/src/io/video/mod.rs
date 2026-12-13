@@ -183,6 +183,10 @@ impl Video {
         }
     }
 
+    pub(crate) fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
     pub(crate) fn render(&mut self) -> &[u32] {
         self.renderer.render(&self.frame.buf)
     }
