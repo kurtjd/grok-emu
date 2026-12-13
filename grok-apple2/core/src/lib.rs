@@ -205,7 +205,19 @@ impl<'a> Apple2<'a> {
         self.cycle = (self.cycle + 1) % settings::CYCLES_PER_FRAME;
     }
 
-    fn tick_frame(&mut self) -> bool {
+    /// Returns a rendered `Frame` which includes video and audio data.
+    ///
+    /// If called mid-frame, this will return a partially updated `Frame`.
+    pub fn render_frame(&mut self) -> Frame<'_> {
+        let video = self.io.video.render();
+        let audio = self.io.speaker.samples();
+        Frame { video, audio }
+    }
+
+    /// Step the Apple II a single clock cycle.
+    ///
+    /// Returns `true` if the frame was completed with this cycle.
+    pub fn step_cycle(&mut self) -> bool {
         if self.cycle == 0 {
             self.io.speaker.begin_frame();
         }
@@ -218,56 +230,6 @@ impl<'a> Apple2<'a> {
             self.io.video.handle_flash();
         }
         frame_complete
-    }
-
-    fn render_frame(&mut self) -> Frame<'_> {
-        let video = self.io.video.render();
-        let audio = self.io.speaker.samples();
-        Frame { video, audio }
-    }
-
-    /// Step the Apple II a single clock cycle.
-    ///
-    /// Returns a partially updated `Frame`.
-    ///
-    /// Do **NOT** call this in a tight loop, as it will render a frame every cycle which is
-    /// extremely inefficient.
-    ///
-    /// For normal real-time operation, call [`Self::step_frame`] instead.
-    pub fn step_cycle(&mut self) -> Frame<'_> {
-        let _ = self.tick_frame();
-        self.render_frame()
-    }
-
-    /// Step the Apple II a single instruction (a variable number of clock cycles).
-    ///
-    /// If called mid-instruction (due to previous calls to [`Self::step_cycle`] for instance),
-    /// completes the current instruction.
-    ///
-    /// Returns a partially updated `Frame`.
-    ///
-    /// Do **NOT** call this in a tight loop, as it will render a frame every instruction which is
-    /// inefficient.
-    ///
-    /// For normal real-time operation, call [`Self::step_frame`] instead.
-    pub fn step_instruction(&mut self) -> Frame<'_> {
-        loop {
-            let _ = self.tick_frame();
-            if self.cpu.is_instruction_boundary() || self.cpu.state() == grok_6502::State::Halt {
-                return self.render_frame();
-            }
-        }
-    }
-
-    /// Step the Apple II a single frame (at most 17,030 clock cycles).
-    ///
-    /// If called mid-frame (due to previous calls to [`Self::step_cycle`] for instance),
-    /// completes the current frame.
-    ///
-    /// Returns the `Frame` data.
-    pub fn step_frame(&mut self) -> Frame<'_> {
-        while !self.tick_frame() {}
-        self.render_frame()
     }
 
     pub fn input(&mut self, char: u8, shift: bool, ctrl: bool) {
