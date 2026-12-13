@@ -213,6 +213,10 @@ impl ControllerCard {
             self.reading_byte = false;
         }
     }
+
+    fn rom_read(&self, addr: u16) -> Option<u8> {
+        self.rom.get((addr & 0xFF) as usize).copied()
+    }
 }
 
 impl crate::peripheral::Peripheral for ControllerCard {
@@ -300,11 +304,33 @@ impl crate::peripheral::Peripheral for ControllerCard {
     }
 
     fn io_select(&mut self, bus: &mut dyn Bus, _pins: &mut crate::peripheral::Pins) {
-        let addr = (bus.addr() & 0xFF) as usize;
-        bus.set_data(self.rom[addr]);
+        bus.set_data(
+            self.rom_read(bus.addr())
+                .expect("Will always be in bounds in normal execution"),
+        );
     }
 
     fn io_strobe(&mut self, _bus: &mut dyn Bus, _pins: &mut super::Pins) {
         // Intentionally do nothing
+    }
+
+    fn peek_rom(&self, addr: u16) -> Option<u8> {
+        self.rom_read(addr)
+    }
+
+    fn peek_io(&self, _addr: u16) -> Option<u8> {
+        // Revisit: Maybe refactor to have this return the next data byte from the disk in a way
+        // that makes sense without advancing the disk state machine.
+        None
+    }
+
+    fn peek_strobe(&self, _addr: u16) -> Option<u8> {
+        // The disk controller never uses strobe
+        None
+    }
+
+    fn peek_inh(&self, _addr: u16) -> Option<u8> {
+        // The disk controller never inhibits ROM
+        None
     }
 }

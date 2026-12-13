@@ -84,20 +84,20 @@ impl LanguageCard {
         }
     }
 
-    fn read(&mut self, bus: &mut dyn Bus) {
-        let addr = bus.addr() as usize;
+    fn read(&self, addr: u16) -> Option<u8> {
+        let addr = addr as usize;
 
         match addr {
             BANK_RAM_START..BANK_RAM_END => {
                 let bank_addr = addr - BANK_RAM_START;
                 if self.bank2_active {
-                    bus.set_data(self.bank2_ram[bank_addr])
+                    Some(self.bank2_ram[bank_addr])
                 } else {
-                    bus.set_data(self.bank1_ram[bank_addr])
+                    Some(self.bank1_ram[bank_addr])
                 }
             }
-            EXT_RAM_START..EXT_RAM_END => bus.set_data(self.ext_ram[addr - EXT_RAM_START]),
-            _ => (),
+            EXT_RAM_START..EXT_RAM_END => Some(self.ext_ram[addr - EXT_RAM_START]),
+            _ => None,
         }
     }
 
@@ -124,14 +124,16 @@ impl super::Peripheral for LanguageCard {
     fn tick(&mut self, bus: &mut dyn Bus, pins: &mut super::Pins) {
         match bus.op() {
             bus::Op::Read if self.ram_read => {
-                pins.set_inh(true);
-                self.read(bus);
+                pins.set_inh_active();
+                if let Some(data) = self.read(bus.addr()) {
+                    bus.set_data(data);
+                }
             }
             bus::Op::Write if self.ram_write => {
-                pins.set_inh(true);
+                pins.set_inh_active();
                 self.write(bus);
             }
-            _ => pins.set_inh(false),
+            _ => (),
         }
     }
 
@@ -177,5 +179,24 @@ impl super::Peripheral for LanguageCard {
 
     fn io_strobe(&mut self, _bus: &mut dyn Bus, _pins: &mut super::Pins) {
         // Intentionally do nothing
+    }
+
+    fn peek_rom(&self, _addr: u16) -> Option<u8> {
+        // The language card has no ROM
+        None
+    }
+
+    fn peek_io(&self, _addr: u16) -> Option<u8> {
+        // The language card only has soft-switches
+        None
+    }
+
+    fn peek_strobe(&self, _addr: u16) -> Option<u8> {
+        // The language card never uses strobe
+        None
+    }
+
+    fn peek_inh(&self, addr: u16) -> Option<u8> {
+        if self.ram_read { self.read(addr) } else { None }
     }
 }

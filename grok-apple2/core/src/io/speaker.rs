@@ -43,6 +43,10 @@ impl Speaker {
         self.polarity = !self.polarity;
     }
 
+    pub(crate) fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
     pub(crate) fn samples(&mut self) -> &[bool] {
         &self.samples
     }

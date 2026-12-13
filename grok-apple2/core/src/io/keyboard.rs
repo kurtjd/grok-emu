@@ -56,6 +56,13 @@ impl Keyboard {
         }
     }
 
+    pub(crate) fn peek(&self, addr: u16) -> Option<u8> {
+        match (addr >> 4) & 0xF {
+            DATA => Some(self.data),
+            _ => None,
+        }
+    }
+
     fn is_valid_key(&self, ascii: u8) -> bool {
         matches!(ascii, b' '..=b'^' | b'_' | BACKSPACE | RETURN | ESCAPE)
     }

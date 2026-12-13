@@ -22,7 +22,7 @@ pub enum State {
 
 bitflags! {
     #[derive(Default, Clone, Copy)]
-    struct StatusFlags: u8 {
+    pub struct StatusFlags: u8 {
         const N = 1 << 7;   // Negative
         const V = 1 << 6;   // Overflow
         const E = 1 << 5;   // Extension (unused, but initialized to 1)
@@ -75,33 +75,38 @@ pub(crate) enum Instruction {
     Misc(fn(&mut Cpu, &mut dyn Bus)),
 }
 
+/// Instruction register to hold the current opcode being executed,
+/// as well as the address of the beginning of the instruction.
+#[derive(Clone, Copy)]
+pub struct InstructionReg {
+    addr: u16,
+    opcode: &'static opcodes::Opcode,
+}
+
+impl InstructionReg {
+    /// Returns the address pointing to the beginning (first byte)
+    /// of the currently executing instruction.
+    pub fn address(&self) -> u16 {
+        self.addr
+    }
+}
+
 // Stuff just used by the emulator internally, but not used by instructions directly
+#[derive(Default, Clone, Copy)]
 struct Internal {
     // Scratch mainly for holding intermediate values between ticks during instruction execution
     scratch: [u8; 2],
     scratch2: [u8; 2],
 
-    // Instruction register to hold the current opcode being executed
-    ir: &'static opcodes::Opcode,
+    ir: Option<InstructionReg>,
 
     // Holds the last set reset address
     rstaddr: Option<u16>,
 }
 
-impl Default for Internal {
-    fn default() -> Self {
-        Self {
-            scratch: [0; 2],
-            scratch2: [0; 2],
-            ir: &opcodes::OPCODES[0],
-            rstaddr: None,
-        }
-    }
-}
-
-// All registers of the 6502
-#[derive(Default)]
-struct Registers {
+/// All registers of the 6502.
+#[derive(Clone, Copy, Default)]
+pub struct Registers {
     pc: u16,            // Program counter
     s: u8,              // Stack pointer
     a: u8,              // Accumulator
@@ -109,6 +114,43 @@ struct Registers {
     y: u8,              // Y register
     p: StatusFlags,     // Status
     internal: Internal, // Private registers not used by instructions
+}
+
+impl Registers {
+    /// Return the contents of the `PC` register (Program Counter).
+    pub fn pc(&self) -> u16 {
+        self.pc
+    }
+
+    /// Return the contents of the `S` register (Stack Pointer).
+    pub fn s(&self) -> u8 {
+        self.s
+    }
+
+    /// Return the contents of the `A` register (Accumulator).
+    pub fn a(&self) -> u8 {
+        self.a
+    }
+
+    /// Return the contents of the `X` register.
+    pub fn x(&self) -> u8 {
+        self.x
+    }
+
+    /// Return the contents of the `Y` register.
+    pub fn y(&self) -> u8 {
+        self.y
+    }
+
+    /// Return the contents of the `P` register (Status Flags).
+    pub fn p(&self) -> StatusFlags {
+        self.p
+    }
+
+    /// Return a reference to the contents of the instruction register.
+    pub fn ir(&self) -> &Option<InstructionReg> {
+        &self.internal.ir
+    }
 }
 
 /// A clock-phase stepped MOS 6502 emulator.
@@ -137,6 +179,7 @@ impl Cpu {
     pub fn reset(&mut self, bus: &mut dyn Bus) {
         self.state = State::Reset;
         self.hcycle = 0;
+        self.registers.internal.ir = None;
 
         // Disable interrupts flag and extension bit should be set
         self.registers.p = StatusFlags::E | StatusFlags::I;
@@ -256,6 +299,16 @@ impl Cpu {
         self.state
     }
 
+    /// Returns a reference to the [`Registers`] of the CPU.
+    pub fn registers(&self) -> &Registers {
+        &self.registers
+    }
+
+    /// Returns the half-cycle of the currently executing instruction of the CPU.
+    pub fn half_cycle(&self) -> u8 {
+        self.hcycle
+    }
+
     /// Returns `true` if the CPU is currently at an instruction boundary
     /// (as in, it has just completed the previous instruction and is about to start a new one).
     pub fn is_instruction_boundary(&self) -> bool {
@@ -285,13 +338,20 @@ impl Cpu {
         match self.hcycle {
             // T0 (Fetch opcode)
             1 => self.fetch_pc(bus),
-            2 => self.registers.internal.ir = &opcodes::OPCODES[bus.data() as usize],
+            2 => {
+                if self.state == State::Run {
+                    self.registers.internal.ir = Some(InstructionReg {
+                        addr: self.registers.pc.wrapping_sub(1),
+                        opcode: &opcodes::OPCODES[bus.data() as usize],
+                    })
+                }
+            }
             _ => unreachable!(),
         }
     }
 
     fn dispatch_acm0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
         match self.hcycle {
             // T1 (Dummy read + execute)
             3 => bus.start_read(self.registers.pc),
@@ -307,7 +367,7 @@ impl Cpu {
     }
 
     fn dispatch_abs0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch low byte of address)
@@ -374,7 +434,8 @@ impl Cpu {
     }
 
     fn dispatch_imp0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
+
         match opcode.instr {
             Instruction::SingleByte(exec) => match self.hcycle {
                 // T1 (Dummy read + execute)
@@ -421,7 +482,8 @@ impl Cpu {
     }
 
     fn dispatch_imm0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
+
         match self.hcycle {
             // T1 (Fetch immediate operand + execute)
             3 => self.fetch_pc(bus),
@@ -437,7 +499,7 @@ impl Cpu {
     }
 
     fn dispatch_abs_offset(&mut self, bus: &mut dyn Bus, offset: u8) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch low byte of address)
@@ -528,7 +590,7 @@ impl Cpu {
     }
 
     fn dispatch_ind0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch low byte of indirect address)
@@ -575,7 +637,7 @@ impl Cpu {
     }
 
     fn dispatch_indx(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch pg0 base address)
@@ -649,7 +711,7 @@ impl Cpu {
     }
 
     fn dispatch_indy(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch pg0 indirect address)
@@ -750,7 +812,7 @@ impl Cpu {
     }
 
     fn dispatch_rel0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch branch offset + execute)
@@ -807,7 +869,7 @@ impl Cpu {
     }
 
     fn dispatch_zpg0(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch zero page address)
@@ -861,7 +923,7 @@ impl Cpu {
     }
 
     fn dispatch_zpg_offset(&mut self, bus: &mut dyn Bus, offset: u8) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match self.hcycle {
             // T1 (Fetch zero page address)
@@ -919,7 +981,7 @@ impl Cpu {
     }
 
     fn dispatch(&mut self, bus: &mut dyn Bus) {
-        let opcode = self.registers.internal.ir;
+        let opcode = self.registers.internal.ir.expect("Infallible").opcode;
 
         match opcode.mode {
             AddrMode::Acm0 => self.dispatch_acm0(bus),

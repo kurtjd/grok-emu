@@ -1,5 +1,5 @@
 pub mod io;
-mod memory;
+pub mod memory;
 pub mod peripheral;
 
 macro_rules! vscan {
@@ -111,7 +111,7 @@ impl<'a> Apple2<'a> {
 
     pub fn load_ram_direct(
         &mut self,
-        addr: usize,
+        addr: u16,
         data: &[u8],
     ) -> Result<(), memory::OutOfBoundsError> {
         self.ram.load(addr, data)
@@ -122,10 +122,10 @@ impl<'a> Apple2<'a> {
             data.get(0..2)
                 .ok_or(memory::OutOfBoundsError)?
                 .try_into()
-                .unwrap(),
+                .expect("Infallible"),
         );
         // The next 2 bytes would be the length but we already know that from data.len()
-        self.ram.load(addr as usize, &data[4..])
+        self.ram.load(addr, &data[4..])
     }
 
     /// Reset the Apple II+ and begin executing at the specified address (if any) from the last call
@@ -139,6 +139,31 @@ impl<'a> Apple2<'a> {
     /// If not specified, the CPU will fetch the reset vector address from the typical location in ROM.
     pub fn reset_at(&mut self, addr: Option<u16>) {
         self.cpu.reset_at(&mut self.bus, addr);
+    }
+
+    /// Returns a reference to the [`Cpu`] of the Apple II.
+    pub fn cpu(&self) -> &Cpu {
+        &self.cpu
+    }
+
+    /// Returns a reference to the [`Bus`] of the Apple II.
+    pub fn bus(&self) -> &impl Bus {
+        &self.bus
+    }
+
+    /// Returns a reference to the [`Ram`] of the Apple II.
+    pub fn ram(&self) -> &Ram {
+        &self.ram
+    }
+
+    /// Returns a reference to the [`Rom`] of the Apple II.
+    pub fn rom(&self) -> &Rom {
+        &self.rom
+    }
+
+    /// Returns the cycle of the current frame.
+    pub fn frame_cycle(&self) -> u16 {
+        self.cycle
     }
 
     fn tick(&mut self) {
@@ -273,6 +298,38 @@ impl<'a> Apple2<'a> {
             .as_deref()?
             .as_any()
             .downcast_ref::<T>()
+    }
+
+    /// Returns a byte at the given address, if any.
+    ///
+    /// This guarantees no side-effects (such as the toggling of soft-switches) and bypasses the bus.
+    ///
+    /// If the given address is within the peripheral space, the returned data depends on which,
+    /// if any, peripheral owns the given address.
+    ///
+    /// If the given address is within the ROM space, and a peripheral is inhibiting ROM, the
+    /// peripheral card will have a chance to return data if it wishes instead of ROM.
+    ///
+    /// If you want to explicitly peek ROM or RAM, it may be better to call [`Self::rom`]
+    /// or [`Self::ram`] respectively to avoid inhibition.
+    ///
+    /// This does NOT honor floating-bus behavior. So in the case this returns `None`,
+    /// you may wish to then read [`Bus::data`] to get the last value on the bus (though a return
+    /// of `None` does not guarantee that the CPU would have read the floating bus during normal
+    /// execution).
+    pub fn peek(&self, addr: u16) -> Option<u8> {
+        match addr {
+            mem_map::RAM..mem_map::BUILTIN_IO => self.ram.peek(addr),
+            mem_map::BUILTIN_IO..mem_map::PERIPHERAL_IO => self.io.peek(addr),
+            mem_map::PERIPHERAL_IO..mem_map::ROM => self.peripherals.peek(addr),
+
+            // If a peripheral card is inhibiting ROM, we should peek from there instead
+            // of motherboard ROM directly.
+            mem_map::ROM.. => self
+                .peripherals
+                .peek_inh(addr)
+                .or_else(|| self.rom.peek(addr)),
+        }
     }
 
     fn decode(&mut self) {

@@ -24,18 +24,19 @@ pub struct Pins {
 }
 
 impl Pins {
-    /// Returns whewther the INH (inhibit) pin is currently active.
+    /// Returns whether the INH (inhibit) pin is currently active.
     ///
     /// If active, motherboard ROM should not drive the data bus.
     pub fn inh(&self) -> bool {
         self.inh
     }
 
-    /// Sets the active state of the INH (inhibit) pin.
+    /// Sets the INH (inhibit) pin active, preventing motherboard ROM from driving the data bus.
     ///
-    /// If set active, motherboard ROM should not drive the data bus.
-    pub fn set_inh(&mut self, inh: bool) {
-        self.inh = inh;
+    /// Peripherals will never manually release the INH pin (that is the core's responsibility).
+    /// Thus, peripherals should always set INH active every cycle if they wish to inhibit ROM.
+    pub fn set_inh_active(&mut self) {
+        self.inh = true;
     }
 
     pub(crate) fn new() -> Self {
@@ -61,6 +62,9 @@ impl Default for Peripherals<'_> {
 
 impl Peripherals<'_> {
     pub(crate) fn tick(&mut self, bus: &mut dyn Bus) {
+        // Clear INH first, then peripherals can decide if they want to drive it again.
+        self.pins.inh = false;
+
         for peripheral in self.slots.iter_mut().flatten() {
             peripheral.tick(bus, &mut self.pins);
         }
@@ -102,6 +106,43 @@ impl Peripherals<'_> {
             _ => unreachable!(),
         }
     }
+
+    fn peek_io(&self, addr: u16) -> Option<u8> {
+        let slot = (addr - mem_map::DEVICE_SELECT) / 0x10;
+        self.slots.get(slot as usize)?.as_ref()?.peek_io(addr)
+    }
+
+    fn peek_rom(&self, addr: u16) -> Option<u8> {
+        // Slot 0 does not have ROM space
+        let slot = ((addr - mem_map::IO_SELECT) / 0x100) + 1;
+        self.slots.get(slot as usize)?.as_ref()?.peek_rom(addr)
+    }
+
+    pub(crate) fn peek(&self, addr: u16) -> Option<u8> {
+        match addr {
+            mem_map::DEVICE_SELECT..mem_map::IO_SELECT => self.peek_io(addr),
+            mem_map::IO_SELECT..mem_map::IO_STROBE => self.peek_rom(addr),
+            mem_map::IO_STROBE.. => self
+                .slots
+                .get(self.active_slot)?
+                .as_ref()?
+                .peek_strobe(addr),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn peek_inh(&self, addr: u16) -> Option<u8> {
+        // We iterate in reverse because in normal execution, in the rare case where two cards
+        // might try to inhibit ROM, the last card to tick will overwrite the data bus,
+        // so we mirror that here.
+        for peripheral in self.slots.iter().rev().flatten() {
+            if let Some(data) = peripheral.peek_inh(addr) {
+                return Some(data);
+            }
+        }
+
+        None
+    }
 }
 
 /// Interface for various Apple II peripheral cards that aren't built directly into the motherboard.
@@ -127,6 +168,28 @@ pub trait Peripheral: AsAny {
     ///
     /// This allows the peripheral to make use of the extended ROM range.
     fn io_strobe(&mut self, bus: &mut dyn Bus, pins: &mut Pins);
+
+    /// Returns a byte from the peripheral's ROM at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn peek_rom(&self, addr: u16) -> Option<u8>;
+
+    /// Returns a byte from the peripheral's MMIO at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn peek_io(&self, addr: u16) -> Option<u8>;
+
+    /// Returns a byte from the peripheral's extended ROM at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn peek_strobe(&self, addr: u16) -> Option<u8>;
+
+    /// Returns a byte from the peripheral's ROM overlay at the given address, if any.
+    ///
+    /// Returns `None` if the peripheral is not currently read-inhibiting ROM.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn peek_inh(&self, addr: u16) -> Option<u8>;
 }
 
 // This allows user/frontend to downcast the peripheral back into a concrete type.
