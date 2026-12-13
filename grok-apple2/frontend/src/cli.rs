@@ -173,7 +173,7 @@ impl StartupBinary {
         let result = if self.dos33 {
             machine.load_ram_dos33(&self.data)
         } else {
-            machine.load_ram_direct(usize::from(self.address), &self.data)
+            machine.load_ram_direct(self.address, &self.data)
         };
         result.map_err(|_| format!("Unable to load {} into main RAM", self.path.display()))?;
         machine.reset_at(self.run.then_some(self.address));
