@@ -19,6 +19,7 @@ const ACCENT: Color32 = Color32::from_rgb(104, 165, 230);
 pub(crate) const CHANGED: Color32 = Color32::from_rgb(158, 213, 255);
 const FIELD: Color32 = Color32::from_rgb(6, 8, 11);
 const SELECTED: Color32 = Color32::from_rgb(26, 46, 70);
+const INPUT_FORMAT_HINT: &str = "Value: $HEX, 0xHEX, or decimal";
 
 fn style(ui: &mut egui::Ui) {
     let visuals = &mut ui.style_mut().visuals;
@@ -185,20 +186,18 @@ impl AddressField {
     }
 
     fn input_with_width(&mut self, ui: &mut egui::Ui, id: &'static str, width: f32) -> bool {
-        let response = self.widget(ui, id, width);
+        let response = self.widget(ui, id, width).on_hover_text(INPUT_FORMAT_HINT);
         response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
     }
 
     fn widget(&mut self, ui: &mut egui::Ui, id: &'static str, width: f32) -> egui::Response {
-        let response = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.text)
-                    .id_salt(id)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(width)
-                    .hint_text("$HEX / decimal"),
-            )
-            .on_hover_text("Value: $HEX, 0xHEX, or decimal");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.text)
+                .id_salt(id)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(width)
+                .hint_text("$HEX / decimal"),
+        );
         if response.changed() {
             self.error = None;
         }
@@ -416,9 +415,8 @@ fn edit_value(
 pub struct DebugUi {
     pub open: bool,
     pub command_error: Option<String>,
-    peek_field: AddressField,
-    peek_address: u16,
-    poke_field: AddressField,
+    memory_address: AddressField,
+    memory_data: AddressField,
     breakpoint_field: AddressField,
     ram: MemoryInspector,
     rom: MemoryInspector,
@@ -435,9 +433,11 @@ impl Default for DebugUi {
         Self {
             open: false,
             command_error: None,
-            peek_field: AddressField::new(0),
-            peek_address: 0,
-            poke_field: AddressField::new(0),
+            memory_address: AddressField::new(0),
+            memory_data: AddressField {
+                text: "$00".to_owned(),
+                error: None,
+            },
             breakpoint_field: AddressField::new(0x800),
             ram: MemoryInspector::new(MemoryRegion::Ram),
             rom: MemoryInspector::new(MemoryRegion::Rom),
@@ -1029,78 +1029,78 @@ impl DebugUi {
                     }
                 });
             }
-            ui.horizontal(|ui| {
-                let peek_width = 52.0;
-                let input_width = ui.available_width() - peek_width - ui.spacing().item_spacing.x;
-                let submitted =
-                    self.peek_field
-                        .input_with_width(ui, "debug_peek_address", input_width);
-                if (ui
-                    .add_sized(
-                        [peek_width, ui.spacing().interact_size.y],
-                        egui::Button::new("Peek"),
-                    )
-                    .clicked()
-                    || submitted)
-                    && let Some(address) = self.peek_field.parse()
-                {
-                    self.peek_address = address;
-                }
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let focused = ui.memory(|memory| memory.focused());
+            let mut peek_submitted = false;
+            let mut poke_submitted = false;
+            ui.columns(2, |columns| {
+                columns[0].label(RichText::new("Address").small().color(MUTED));
+                let width = columns[0].available_width();
+                let address = self
+                    .memory_address
+                    .widget(&mut columns[0], "debug_memory_address", width)
+                    .on_hover_text(INPUT_FORMAT_HINT);
+                peek_submitted = enter && focused == Some(address.id);
+                columns[1].label(RichText::new("Data").small().color(MUTED));
+                let width = columns[1].available_width();
+                let data = self
+                    .memory_data
+                    .widget(&mut columns[1], "debug_memory_data", width);
+                poke_submitted = enter && focused == Some(data.id);
+                let tooltip = match parse_address(&self.memory_data.text) {
+                    Ok(value) if value <= u16::from(u8::MAX) => {
+                        format!("{}\n{INPUT_FORMAT_HINT}", numeric_tooltip(value, 8))
+                    }
+                    _ => self
+                        .memory_data
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| INPUT_FORMAT_HINT.to_owned()),
+                };
+                data.on_hover_text(tooltip);
             });
-            self.peek_field.show_error(ui);
-            ui.add_enabled_ui(paused, |ui| {
-                ui.horizontal(|ui| {
-                    let width = ui.available_width() - 52.0 - ui.spacing().item_spacing.x;
-                    let submitted = self
-                        .poke_field
-                        .input_with_width(ui, "debug_poke_value", width);
-                    if ui
-                        .add_sized(
-                            [52.0, ui.spacing().interact_size.y],
-                            egui::Button::new("Poke"),
-                        )
-                        .on_hover_text("Write a byte at the address above.")
-                        .on_disabled_hover_text("Pause execution to edit memory.")
-                        .clicked()
-                        || submitted
+            ui.horizontal(|ui| {
+                if (ui
+                    .button("Peek")
+                    .on_hover_text("Read Address into Data without I/O side effects.")
+                    .clicked()
+                    || peek_submitted)
+                    && let Some(address) = self.memory_address.parse()
+                {
+                    match DebugController::read_memory(machine, MemorySpace::Mapped, address, 1)[0]
                     {
-                        let address = self.peek_field.parse();
-                        let value = self.poke_field.parse_byte();
-                        if let (Some(address), Some(value)) = (address, value) {
-                            commands.push(DebugCommand::Edit(DebugEdit::Poke {
-                                space: MemorySpace::Mapped,
-                                address,
-                                value,
-                            }));
+                        Some(value) => {
+                            self.memory_data.text = format!("${value:02X}");
+                            self.memory_data.error = None;
+                        }
+                        None => {
+                            self.memory_data.text = "??".to_owned();
+                            self.memory_data.error =
+                                Some(format!("Peek unavailable at ${address:04X}."));
                         }
                     }
-                });
-            });
-            self.poke_field.show_error(ui);
-            let value =
-                DebugController::read_memory(machine, MemorySpace::Mapped, self.peek_address, 1)[0];
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{:04X}:", self.peek_address))
-                        .monospace()
-                        .color(MUTED),
-                );
-                let response = ui.label(
-                    RichText::new(byte_text(value))
-                        .monospace()
-                        .size(15.0)
-                        .strong()
-                        .color(if value.is_some() { ACCENT } else { MUTED }),
-                );
-                if let Some(value) = value {
-                    response.on_hover_text(numeric_tooltip(u16::from(value), 8));
-                } else {
-                    ui.label(RichText::new("Unavailable").small().color(MUTED))
-                        .on_hover_text(
-                            "Side-effect-free inspection is unavailable at this address.\nThis is not a floating-bus value.",
-                        );
+                    ui.ctx().request_repaint();
+                }
+                if ui
+                    .add_enabled(paused, egui::Button::new("Poke"))
+                    .on_hover_text("Write Data to Address without I/O side effects.")
+                    .on_disabled_hover_text("Pause execution to edit memory.")
+                    .clicked()
+                    || (paused && poke_submitted)
+                {
+                    let address = self.memory_address.parse();
+                    let value = self.memory_data.parse_byte();
+                    if let (Some(address), Some(value)) = (address, value) {
+                        commands.push(DebugCommand::Edit(DebugEdit::Poke {
+                            space: MemorySpace::Mapped,
+                            address,
+                            value,
+                        }));
+                    }
                 }
             });
+            self.memory_address.show_error(ui);
+            self.memory_data.show_error(ui);
         });
     }
 
@@ -2318,7 +2318,7 @@ mod tests {
     }
 
     #[test]
-    fn register_editors_submit_typed_values_without_changing_live_registers() {
+    fn register_editors_submit_values_that_apply_only_after_dispatch() {
         let mut machine = machine();
         machine
             .load_ram_direct(0x800, &[0xa9, 0x11, 0xa2, 0x22, 0xa0, 0x33])
@@ -2334,7 +2334,6 @@ mod tests {
         };
         let mut debugger = DebugController::default();
         debugger.command(&mut machine, DebugCommand::Pause).unwrap();
-        let before = debugger.snapshot(&machine).registers;
         for (text, target, value, edit) in [
             ("0806", ValueTarget::Pc, "ABCD", DebugEdit::Pc(0xabcd)),
             (
@@ -2383,18 +2382,18 @@ mod tests {
                 },
             ),
         ] {
+            let before = debugger.snapshot(&machine).registers;
             assert!(click(&ctx, &mut view, &debugger, &machine, text).is_empty());
             assert_eq!(view.editor.as_ref().unwrap().target, target);
             view.editor.as_mut().unwrap().field.text = value.to_owned();
             let commands = press_key(&ctx, &mut view, &debugger, &machine, egui::Key::Enter);
             assert_eq!(commands, vec![DebugCommand::Edit(edit)]);
             assert!(view.editor.is_none());
-            let error = debugger.command(&mut machine, commands[0]).unwrap_err();
-            assert_eq!(error, crate::debugger::DebugError::WriteUnsupported);
-            view.command_error = Some(error.to_string());
-            let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
-            assert!(contains_text(&output, "no changes were made"));
             assert_eq!(debugger.snapshot(&machine).registers, before);
+            debugger.command(&mut machine, commands[0]).unwrap();
+            let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            assert!(contains_text(&output, value));
+            assert_ne!(debugger.snapshot(&machine).registers, before);
         }
     }
 
@@ -2765,7 +2764,7 @@ mod tests {
     }
 
     #[test]
-    fn mapped_poke_validates_address_and_byte_and_does_not_change_peeked_memory() {
+    fn mapped_poke_validates_drafts_and_applies_only_after_dispatch() {
         let mut machine = machine();
         let ctx = egui::Context::default();
         let mut view = DebugUi {
@@ -2783,10 +2782,13 @@ mod tests {
                 value: 0,
             })]
         );
-        view.peek_field.text = "$0020".to_owned();
-        view.poke_field.text = "$A5".to_owned();
+        view.memory_address.text = "$0020".to_owned();
+        click(&ctx, &mut view, &debugger, &machine, "Peek");
+        assert_eq!(view.memory_data.text, "$00");
+        view.memory_data.text = "$A5".to_owned();
+        let commands = click(&ctx, &mut view, &debugger, &machine, "Poke");
         assert_eq!(
-            click(&ctx, &mut view, &debugger, &machine, "Poke"),
+            commands,
             vec![DebugCommand::Edit(DebugEdit::Poke {
                 space: MemorySpace::Mapped,
                 address: 0x20,
@@ -2794,13 +2796,65 @@ mod tests {
             }),]
         );
         assert_eq!(machine.peek(0x20), Some(0));
-        view.poke_field.text = "$100".to_owned();
+        debugger.command(&mut machine, commands[0]).unwrap();
+        assert_eq!(machine.peek(0x20), Some(0xa5));
+        click(&ctx, &mut view, &debugger, &machine, "Peek");
+        let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        assert_eq!(view.memory_data.text, "$A5");
+        assert!(contains_text(&output, "$A5"));
+        view.memory_data.text = "$100".to_owned();
         assert!(click(&ctx, &mut view, &debugger, &machine, "Poke").is_empty());
-        assert!(view.poke_field.error.is_some());
-        view.poke_field.text = "255".to_owned();
-        view.peek_field.text = "$10000".to_owned();
+        assert!(view.memory_data.error.is_some());
+        view.memory_data.text = "255".to_owned();
+        view.memory_address.text = "$10000".to_owned();
         assert!(click(&ctx, &mut view, &debugger, &machine, "Poke").is_empty());
-        assert!(view.peek_field.error.is_some());
+        assert!(view.memory_address.error.is_some());
+        machine.input(b'A', false, false);
+        view.memory_address.text = "$C010".to_owned();
+        view.memory_data.text = "$00".to_owned();
+        let commands = click(&ctx, &mut view, &debugger, &machine, "Poke");
+        let error = debugger.command(&mut machine, commands[0]).unwrap_err();
+        assert_eq!(error, crate::debugger::DebugError::PokeUnsupported(0xc010));
+        view.command_error = Some(error.to_string());
+        let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        assert!(contains_text(&output, "$C010"));
+        assert!(contains_text(&output, "no changes were made"));
+        assert_eq!(machine.peek(0xc000), Some(0xc1));
+        assert_eq!(machine.peek(0x20), Some(0xa5));
+        assert_eq!(machine.frame_cycle(), 0);
+    }
+
+    #[test]
+    fn memory_field_enter_shortcuts_keep_peek_and_poke_separate() {
+        let mut machine = machine();
+        machine.load_ram_direct(0x20, &[0x7f]).unwrap();
+        let mut debugger = DebugController::default();
+        debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+        let ctx = egui::Context::default();
+        let mut view = DebugUi {
+            open: true,
+            ..Default::default()
+        };
+        click(&ctx, &mut view, &debugger, &machine, "$0000");
+        view.memory_address.text = "$0020".to_owned();
+        assert!(press_key(&ctx, &mut view, &debugger, &machine, egui::Key::Enter).is_empty());
+        assert_eq!(view.memory_data.text, "$7F");
+        click(&ctx, &mut view, &debugger, &machine, "$7F");
+        view.memory_data.text = "$A5".to_owned();
+        let commands = press_key(&ctx, &mut view, &debugger, &machine, egui::Key::Enter);
+        assert_eq!(
+            commands,
+            vec![DebugCommand::Edit(DebugEdit::Poke {
+                space: MemorySpace::Mapped,
+                address: 0x20,
+                value: 0xa5,
+            })]
+        );
+        assert_eq!(view.memory_data.text, "$A5");
+        assert_eq!(machine.peek(0x20), Some(0x7f));
+        debugger.command(&mut machine, commands[0]).unwrap();
+        assert_eq!(machine.peek(0x20), Some(0xa5));
+        assert_eq!(machine.frame_cycle(), 0);
     }
 
     #[test]
@@ -3248,10 +3302,10 @@ mod tests {
             click(&ctx, &mut view, &debugger, &machine, "Add"),
             vec![DebugCommand::AddBreakpoint(0xbeef)]
         );
-        view.peek_field.text = "-1".to_owned();
+        view.memory_address.text = "-1".to_owned();
         assert!(click(&ctx, &mut view, &debugger, &machine, "Peek").is_empty());
-        assert!(view.peek_field.error.is_some());
-        assert_eq!(view.peek_address, 0);
+        assert!(view.memory_address.error.is_some());
+        assert_eq!(view.memory_data.text, "$00");
     }
 
     #[test]
@@ -3276,23 +3330,30 @@ mod tests {
             let ctx = egui::Context::default();
             let mut view = DebugUi {
                 open: true,
-                peek_field: AddressField::new(address),
-                peek_address: address,
+                memory_address: AddressField::new(address),
                 ..Default::default()
             };
+            view.memory_data.text = "$A5".to_owned();
             let debugger = DebugController::default();
             let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
             for label in ["DEC ", "BIN ", "ASCII "] {
                 assert!(!contains_text(&output, label));
             }
-            let output = hover(&ctx, &mut view, &debugger, &machine, hex);
+            assert!(click(&ctx, &mut view, &debugger, &machine, "Peek").is_empty());
+            let data = if value.is_some() {
+                format!("${hex}")
+            } else {
+                hex.to_owned()
+            };
+            assert_eq!(view.memory_data.text, data);
+            let output = hover(&ctx, &mut view, &debugger, &machine, &data);
             if let Some(expected) = expected {
                 assert!(contains_text(&output, expected));
             } else {
                 for label in ["DEC ", "BIN ", "ASCII "] {
                     assert!(!contains_text(&output, label));
                 }
-                assert!(contains_text(&output, "Unavailable"));
+                assert!(contains_text(&output, "Peek unavailable"));
             }
             assert_eq!(machine.frame_cycle(), 0);
             assert_eq!(machine.peek(0xc000), Some(0xc1));
@@ -3355,14 +3416,17 @@ mod tests {
     }
 
     #[test]
-    fn memory_card_is_compact_and_peeks_without_side_effects() {
+    fn memory_card_is_compact_and_keeps_data_until_peek() {
         let mut machine = machine();
         machine.load_ram_direct(0x20, &[0xa5]).unwrap();
         machine.input(b'A', false, false);
         let ctx = egui::Context::default();
         let mut view = DebugUi {
-            peek_field: AddressField::new(0x20),
-            peek_address: 0x20,
+            memory_address: AddressField::new(0x20),
+            memory_data: AddressField {
+                text: "$A5".to_owned(),
+                error: None,
+            },
             ..Default::default()
         };
         let render = |view: &mut DebugUi| {
@@ -3383,11 +3447,29 @@ mod tests {
         render(&mut view);
         let output = render(&mut view);
         let input = widget_rect(&output, "$0020");
+        let data = widget_rect(&output, "$A5");
         let peek = widget_rect(&output, "Peek");
-        assert!(input.width() > 180.0);
-        assert!(input.right() <= peek.left());
-        assert!(peek.right() <= 286.0);
-        for text in ["RAM", "ROM", "Zero Page", "Stack", "0020:", "A5"] {
+        let poke = widget_rect(&output, "Poke");
+        assert!(input.right() <= data.left());
+        assert!((input.top() - data.top()).abs() < 1.0);
+        assert!(text_bounds(&output, "Address").bottom() < input.top());
+        assert!(text_bounds(&output, "Data").bottom() < data.top());
+        assert!(peek.top() >= input.bottom());
+        assert!(peek.right() <= poke.left());
+        assert!((peek.top() - poke.top()).abs() < 1.0);
+        assert!(data.right() <= 286.0);
+        for text in [
+            "RAM",
+            "ROM",
+            "Zero Page",
+            "Stack",
+            "Address",
+            "Data",
+            "$0020",
+            "$A5",
+            "Peek",
+            "Poke",
+        ] {
             assert!(
                 contains_text(&output, text),
                 "Missing memory readout: {text}"
@@ -3398,7 +3480,6 @@ mod tests {
         assert!(!contains_text(&output, "ASCII "));
         assert!(!contains_text(&output, "Memory-mapped peek"));
         assert!(!contains_text(&output, "Read"));
-        assert!(text_bounds(&output, "A5").height() <= 20.0);
         let card = output
             .shapes
             .iter()
@@ -3412,11 +3493,11 @@ mod tests {
             "Memory card is too tall: {}",
             card.height()
         );
-        view.peek_field = AddressField::new(0xc010);
-        view.peek_address = 0xc010;
+        view.memory_address = AddressField::new(0xc010);
         let output = render(&mut view);
-        assert!(contains_text(&output, "??"));
-        assert!(contains_text(&output, "Unavailable"));
+        assert_eq!(view.memory_data.text, "$A5");
+        assert!(contains_text(&output, "$A5"));
+        assert!(!contains_text(&output, "??"));
         assert!(!contains_text(&output, "DEC "));
         assert!(!contains_text(&output, "BIN "));
         assert_eq!(machine.peek(0xc000), Some(0xc1));

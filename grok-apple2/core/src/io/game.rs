@@ -18,4 +18,8 @@ impl Game {
     pub(crate) fn peek(&self, _addr: u16) -> Option<u8> {
         None
     }
+
+    pub(crate) fn poke(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        None
+    }
 }

@@ -71,22 +71,21 @@ impl Peripherals<'_> {
     }
 
     pub(crate) fn device_select(&mut self, bus: &mut dyn Bus) {
-        let slot = (bus.addr() - mem_map::DEVICE_SELECT) / 0x10;
+        let slot = Self::slot_from_io(bus.addr());
 
-        if let Some(peripheral) = &mut self.slots[slot as usize] {
+        if let Some(peripheral) = &mut self.slots[slot] {
             // Sather 6-4: Device select can also enable extended ROM
-            self.active_slot = slot as usize;
+            self.active_slot = slot;
             peripheral.device_select(bus, &mut self.pins);
         }
     }
 
     pub(crate) fn io_select(&mut self, bus: &mut dyn Bus) {
-        // Slot 0 does not have ROM space
-        let slot = ((bus.addr() - mem_map::IO_SELECT) / 0x100) + 1;
+        let slot = Self::slot_from_rom(bus.addr());
 
-        if let Some(peripheral) = &mut self.slots[slot as usize] {
+        if let Some(peripheral) = &mut self.slots[slot] {
             // Sather 6-4
-            self.active_slot = slot as usize;
+            self.active_slot = slot;
             peripheral.io_select(bus, &mut self.pins);
         }
     }
@@ -107,15 +106,64 @@ impl Peripherals<'_> {
         }
     }
 
+    fn slot_from_rom(rom_addr: u16) -> usize {
+        // Slot 0 does not have ROM space
+        (((rom_addr - mem_map::IO_SELECT) / 0x100) + 1) as usize
+    }
+
+    fn slot_from_io(io_addr: u16) -> usize {
+        ((io_addr - mem_map::DEVICE_SELECT) / 0x10) as usize
+    }
+
     fn peek_io(&self, addr: u16) -> Option<u8> {
-        let slot = (addr - mem_map::DEVICE_SELECT) / 0x10;
-        self.slots.get(slot as usize)?.as_ref()?.peek_io(addr)
+        self.slots
+            .get(Self::slot_from_io(addr))?
+            .as_ref()?
+            .peek_io(addr)
+    }
+
+    fn poke_io(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.slots
+            .get_mut(Self::slot_from_io(addr))?
+            .as_mut()?
+            .poke_io(addr, data)
     }
 
     fn peek_rom(&self, addr: u16) -> Option<u8> {
-        // Slot 0 does not have ROM space
-        let slot = ((addr - mem_map::IO_SELECT) / 0x100) + 1;
-        self.slots.get(slot as usize)?.as_ref()?.peek_rom(addr)
+        self.slots
+            .get(Self::slot_from_rom(addr))?
+            .as_ref()?
+            .peek_rom(addr)
+    }
+
+    fn poke_rom(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.slots
+            .get_mut(Self::slot_from_rom(addr))?
+            .as_mut()?
+            .poke_rom(addr, data)
+    }
+
+    pub(crate) fn peek_inh(&self, addr: u16) -> Option<u8> {
+        // We iterate in reverse because in normal execution, in the rare case where two cards
+        // might try to inhibit ROM, the last card to tick will overwrite the data bus,
+        // so we mirror that here.
+        for peripheral in self.slots.iter().rev().flatten() {
+            if let Some(data) = peripheral.peek_inh(addr) {
+                return Some(data);
+            }
+        }
+
+        None
+    }
+
+    pub(crate) fn poke_inh(&mut self, addr: u16, data: u8) -> Option<()> {
+        // Unlike peek_inh, we want to broadcast the poke to all peripheral cards
+        // But if any accepts, that means ROM write is inhibited so we need to pass that up
+        self.slots
+            .iter_mut()
+            .flatten()
+            .map(|peripheral| peripheral.poke_inh(addr, data))
+            .fold(None, Option::or)
     }
 
     pub(crate) fn peek(&self, addr: u16) -> Option<u8> {
@@ -131,17 +179,17 @@ impl Peripherals<'_> {
         }
     }
 
-    pub(crate) fn peek_inh(&self, addr: u16) -> Option<u8> {
-        // We iterate in reverse because in normal execution, in the rare case where two cards
-        // might try to inhibit ROM, the last card to tick will overwrite the data bus,
-        // so we mirror that here.
-        for peripheral in self.slots.iter().rev().flatten() {
-            if let Some(data) = peripheral.peek_inh(addr) {
-                return Some(data);
-            }
+    pub(crate) fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        match addr {
+            mem_map::DEVICE_SELECT..mem_map::IO_SELECT => self.poke_io(addr, data),
+            mem_map::IO_SELECT..mem_map::IO_STROBE => self.poke_rom(addr, data),
+            mem_map::IO_STROBE.. => self
+                .slots
+                .get_mut(self.active_slot)?
+                .as_mut()?
+                .poke_strobe(addr, data),
+            _ => unreachable!(),
         }
-
-        None
     }
 }
 
@@ -174,15 +222,30 @@ pub trait Peripheral: AsAny {
     /// Implementations MUST remain side-effect free.
     fn peek_rom(&self, addr: u16) -> Option<u8>;
 
+    /// Sets a byte in the peripheral's ROM at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn poke_rom(&mut self, addr: u16, data: u8) -> Option<()>;
+
     /// Returns a byte from the peripheral's MMIO at the given address, if any.
     ///
     /// Implementations MUST remain side-effect free.
     fn peek_io(&self, addr: u16) -> Option<u8>;
 
+    /// Sets a byte in the peripheral's MMIO at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn poke_io(&mut self, addr: u16, data: u8) -> Option<()>;
+
     /// Returns a byte from the peripheral's extended ROM at the given address, if any.
     ///
     /// Implementations MUST remain side-effect free.
     fn peek_strobe(&self, addr: u16) -> Option<u8>;
+
+    /// Sets a byte in the peripheral's extended ROM at the given address, if any.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn poke_strobe(&mut self, addr: u16, data: u8) -> Option<()>;
 
     /// Returns a byte from the peripheral's ROM overlay at the given address, if any.
     ///
@@ -190,6 +253,13 @@ pub trait Peripheral: AsAny {
     ///
     /// Implementations MUST remain side-effect free.
     fn peek_inh(&self, addr: u16) -> Option<u8>;
+
+    /// Sets a byte in the peripheral's ROM overlay at the given address, if any.
+    ///
+    /// Returns `None` if the peripheral is not currently write-inhibiting ROM.
+    ///
+    /// Implementations MUST remain side-effect free.
+    fn poke_inh(&mut self, addr: u16, data: u8) -> Option<()>;
 }
 
 // This allows user/frontend to downcast the peripheral back into a concrete type.

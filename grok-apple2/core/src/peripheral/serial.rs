@@ -530,13 +530,13 @@ impl<S: SerialPort> SuperSerial<S> {
         }
     }
 
-    fn slot_rom_read(&self, addr: u16) -> Option<u8> {
+    fn slot_rom_addr_from(addr: u16) -> usize {
         // Note: The SSC maps its IO ROM space to the last page of extended ROM
-        self.rom.get((0x700 | (addr & 0xFF)) as usize).copied()
+        (0x700 | (addr & 0xFF)) as usize
     }
 
-    fn strobe_rom_read(&self, addr: u16) -> Option<u8> {
-        self.rom.get((addr & 0x7FF) as usize).copied()
+    fn strobe_rom_addr_from(addr: u16) -> usize {
+        (addr & 0x7FF) as usize
     }
 
     fn reg_addr(addr: u16) -> u8 {
@@ -582,20 +582,26 @@ impl<S: SerialPort + 'static> Peripheral for SuperSerial<S> {
 
     fn io_select(&mut self, bus: &mut dyn Bus, _pins: &mut super::Pins) {
         bus.set_data(
-            self.slot_rom_read(bus.addr())
+            self.peek_rom(bus.addr())
                 .expect("Will always be in bounds in normal execution"),
         );
     }
 
     fn io_strobe(&mut self, bus: &mut dyn Bus, _pins: &mut super::Pins) {
         bus.set_data(
-            self.strobe_rom_read(bus.addr())
+            self.peek_strobe(bus.addr())
                 .expect("Will always be in bounds in normal execution"),
         );
     }
 
     fn peek_rom(&self, addr: u16) -> Option<u8> {
-        self.slot_rom_read(addr)
+        self.rom.get(Self::slot_rom_addr_from(addr)).copied()
+    }
+
+    fn poke_rom(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.rom
+            .get_mut(Self::slot_rom_addr_from(addr))
+            .map(|byte| *byte = data)
     }
 
     fn peek_io(&self, addr: u16) -> Option<u8> {
@@ -612,11 +618,39 @@ impl<S: SerialPort + 'static> Peripheral for SuperSerial<S> {
         }
     }
 
+    fn poke_io(&mut self, addr: u16, data: u8) -> Option<()> {
+        match Self::reg_addr(addr) {
+            reg_addr::XDREG => {
+                self.acia.rdreg = data;
+                Some(())
+            }
+
+            // Doesn't really make sense to poke these I think
+            reg_addr::DIPSW1 => None,
+            reg_addr::STATUS => None,
+            reg_addr::DIPSW2 => None,
+            reg_addr::COMMAND => None,
+            reg_addr::CONTROL => None,
+            _ => None,
+        }
+    }
+
     fn peek_strobe(&self, addr: u16) -> Option<u8> {
-        self.strobe_rom_read(addr)
+        self.rom.get(Self::strobe_rom_addr_from(addr)).copied()
+    }
+
+    fn poke_strobe(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.rom
+            .get_mut(Self::strobe_rom_addr_from(addr))
+            .map(|byte| *byte = data)
     }
 
     fn peek_inh(&self, _addr: u16) -> Option<u8> {
+        // SSC never inhibits ROM
+        None
+    }
+
+    fn poke_inh(&mut self, _addr: u16, _data: u8) -> Option<()> {
         // SSC never inhibits ROM
         None
     }

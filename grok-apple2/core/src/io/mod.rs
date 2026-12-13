@@ -53,4 +53,24 @@ impl Io {
             _ => unreachable!(),
         }
     }
+
+    pub(crate) fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        match addr {
+            mem_map::KEYBOARD_EN..mem_map::KEYBOARD_CLR => self.keyboard.poke(addr, data),
+            mem_map::KEYBOARD_CLR..mem_map::CASSETTE_TOGGLE => self.keyboard.poke(addr, data),
+            mem_map::CASSETTE_TOGGLE..mem_map::SPEAKER => None,
+            mem_map::SPEAKER..mem_map::UTIL_STROBE => self.speaker.poke(addr, data),
+            mem_map::UTIL_STROBE..mem_map::SCREEN_MODE => None,
+            mem_map::SCREEN_MODE..mem_map::ANNUNCIATOR => self.video.poke(addr, data),
+            mem_map::ANNUNCIATOR..mem_map::CASSETTE_IN => self.game.poke(addr, data),
+            mem_map::CASSETTE_IN..mem_map::PUSHBTN_IN => None,
+            mem_map::PUSHBTN_IN..mem_map::CONTROLLER_IN => self.game.poke(addr, data),
+            mem_map::CONTROLLER_IN..mem_map::CASSETTE_IN_ALT => self.game.poke(addr, data),
+            mem_map::CASSETTE_IN_ALT..mem_map::PUSHBTN_IN_ALT => None,
+            mem_map::PUSHBTN_IN_ALT..mem_map::CONTROLLER_IN_ALT => self.game.poke(addr, data),
+            mem_map::CONTROLLER_IN_ALT..mem_map::TIMER_TRIGGER => self.game.poke(addr, data),
+            mem_map::TIMER_TRIGGER.. => self.game.poke(addr, data),
+            _ => unreachable!(),
+        }
+    }
 }

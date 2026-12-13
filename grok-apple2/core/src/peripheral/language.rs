@@ -101,21 +101,25 @@ impl LanguageCard {
         }
     }
 
-    fn write(&mut self, bus: &mut dyn Bus) {
-        let addr = bus.addr() as usize;
-        let data = bus.data();
+    fn write(&mut self, addr: u16, data: u8) -> Option<()> {
+        let addr = addr as usize;
 
         match addr {
             BANK_RAM_START..BANK_RAM_END => {
                 let bank_addr = addr - BANK_RAM_START;
                 if self.bank2_active {
                     self.bank2_ram[bank_addr] = data;
+                    Some(())
                 } else {
                     self.bank1_ram[bank_addr] = data;
+                    Some(())
                 }
             }
-            EXT_RAM_START..EXT_RAM_END => self.ext_ram[addr - EXT_RAM_START] = data,
-            _ => (),
+            EXT_RAM_START..EXT_RAM_END => {
+                self.ext_ram[addr - EXT_RAM_START] = data;
+                Some(())
+            }
+            _ => None,
         }
     }
 }
@@ -131,7 +135,7 @@ impl super::Peripheral for LanguageCard {
             }
             bus::Op::Write if self.ram_write => {
                 pins.set_inh_active();
-                self.write(bus);
+                let _ = self.write(bus.addr(), bus.data());
             }
             _ => (),
         }
@@ -186,7 +190,17 @@ impl super::Peripheral for LanguageCard {
         None
     }
 
+    fn poke_rom(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        // The language card has no ROM
+        None
+    }
+
     fn peek_io(&self, _addr: u16) -> Option<u8> {
+        // The language card only has soft-switches
+        None
+    }
+
+    fn poke_io(&mut self, _addr: u16, _data: u8) -> Option<()> {
         // The language card only has soft-switches
         None
     }
@@ -196,7 +210,20 @@ impl super::Peripheral for LanguageCard {
         None
     }
 
+    fn poke_strobe(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        // The language card never uses strobe
+        None
+    }
+
     fn peek_inh(&self, addr: u16) -> Option<u8> {
         if self.ram_read { self.read(addr) } else { None }
+    }
+
+    fn poke_inh(&mut self, addr: u16, data: u8) -> Option<()> {
+        if self.ram_write {
+            self.write(addr, data)
+        } else {
+            None
+        }
     }
 }

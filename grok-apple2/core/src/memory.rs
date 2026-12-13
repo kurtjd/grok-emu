@@ -46,6 +46,15 @@ impl Ram {
     pub fn peek(&self, addr: u16) -> Option<u8> {
         self.data.get(addr as usize).copied()
     }
+
+    /// Sets the byte in RAM at the given address, if any.
+    ///
+    /// **NOTE**
+    ///
+    /// This takes a CPU address, not necessarily an index into the RAM buffer directly.
+    pub fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.data.get_mut(addr as usize).map(|byte| *byte = data)
+    }
 }
 
 impl<I: SliceIndex<[u8]>> Index<I> for Ram {
@@ -94,6 +103,16 @@ impl Rom {
     /// This takes a CPU address, not necessarily an index into the ROM buffer directly.
     pub fn peek(&self, addr: u16) -> Option<u8> {
         self.read_data(addr)
+    }
+
+    /// Sets the byte in ROM at the given address, if any.
+    ///
+    /// **NOTE**
+    ///
+    /// This takes a CPU address, not necessarily an index into the ROM buffer directly.
+    pub fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        let addr = addr.checked_sub(crate::mem_map::ROM)?;
+        self.data.get_mut(addr as usize).map(|byte| *byte = data)
     }
 }
 
