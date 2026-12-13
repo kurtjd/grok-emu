@@ -1,8 +1,11 @@
 //! Frontend execution policy and inspection data, independent of egui and transport.
-//! Edit commands are paused-only requests and return `WriteUnsupported` until core writes exist.
+//! Edits require pause and use side-effect-free core APIs; PC edits also require an instruction boundary.
 //! Execution totals track completed instructions and frames since power-on, across CPU resets.
 
-use grok_6502::{State, bus::Bus};
+use grok_6502::{
+    State, StatusFlags,
+    bus::{self, Bus},
+};
 use grok_apple2_core::{Apple2, settings};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -78,7 +81,7 @@ pub enum BusSignal {
     So,
 }
 
-/// Validated write requests. These must never be treated as applied until the core supports them.
+/// Validated write requests, applied only when dispatched to the paused machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugEdit {
     Pc(u16),
@@ -110,7 +113,9 @@ pub enum DebugError {
     DuplicateBreakpoint(u16),
     MissingBreakpoint(u16),
     EditRequiresPause,
-    WriteUnsupported,
+    PcRequiresInstructionBoundary,
+    PokeUnsupported(u16),
+    MemoryOutOfBounds { space: MemorySpace, address: u16 },
 }
 
 impl fmt::Display for DebugError {
@@ -124,12 +129,22 @@ impl fmt::Display for DebugError {
                 write!(f, "There is no breakpoint at ${address:04X}.")
             }
             Self::EditRequiresPause => write!(f, "Pause execution before editing machine state."),
-            Self::WriteUnsupported => {
-                write!(
-                    f,
-                    "Core write support is not implemented yet; no changes were made."
-                )
+            Self::PcRequiresInstructionBoundary => {
+                write!(f, "Step to an instruction boundary before editing PC.")
             }
+            Self::PokeUnsupported(address) => write!(
+                f,
+                "Side-effect-free poke is unsupported at ${address:04X}; no changes were made."
+            ),
+            Self::MemoryOutOfBounds { space, address } => write!(
+                f,
+                "Address ${address:04X} is outside {}.",
+                match space {
+                    MemorySpace::Mapped => "CPU-mapped memory",
+                    MemorySpace::Ram => "physical RAM",
+                    MemorySpace::Rom => "physical ROM",
+                }
+            ),
         }
     }
 }
@@ -289,13 +304,79 @@ impl DebugController {
                     .remove(&address)
                     .ok_or(DebugError::MissingBreakpoint(address))?;
             }
-            DebugCommand::Edit(_edit) => {
+            DebugCommand::Edit(edit) => {
                 if !self.is_paused() {
                     return Err(DebugError::EditRequiresPause);
                 }
-                // TODO: Apply register, flag, bus, and mapped/physical memory edits via core poke APIs.
-                // Do not simulate a write with bus cycles, RAM loading, or changes to UI snapshots.
-                return Err(DebugError::WriteUnsupported);
+                match edit {
+                    DebugEdit::Pc(pc) => {
+                        if !machine.cpu().is_instruction_boundary() {
+                            return Err(DebugError::PcRequiresInstructionBoundary);
+                        }
+                        machine.cpu_mut().registers_mut().set_pc(pc);
+                    }
+                    DebugEdit::Register { register, value } => {
+                        let registers = machine.cpu_mut().registers_mut();
+                        match register {
+                            ByteRegister::S => registers.set_s(value),
+                            ByteRegister::A => registers.set_a(value),
+                            ByteRegister::X => registers.set_x(value),
+                            ByteRegister::Y => registers.set_y(value),
+                            ByteRegister::P => {
+                                registers.set_p(StatusFlags::from_bits_retain(value))
+                            }
+                        }
+                    }
+                    DebugEdit::StatusFlag { flag, active } => {
+                        let registers = machine.cpu_mut().registers_mut();
+                        let mut status = registers.p();
+                        status.set(
+                            match flag {
+                                StatusFlag::N => StatusFlags::N,
+                                StatusFlag::V => StatusFlags::V,
+                                StatusFlag::E => StatusFlags::E,
+                                StatusFlag::B => StatusFlags::B,
+                                StatusFlag::D => StatusFlags::D,
+                                StatusFlag::I => StatusFlags::I,
+                                StatusFlag::Z => StatusFlags::Z,
+                                StatusFlag::C => StatusFlags::C,
+                            },
+                            active,
+                        );
+                        registers.set_p(status);
+                    }
+                    DebugEdit::BusAddress(address) => machine.bus_mut().set_addr(address),
+                    DebugEdit::BusData(data) => machine.bus_mut().set_data(data),
+                    DebugEdit::BusRead(reading) => machine.bus_mut().set_op(if reading {
+                        bus::Op::Read
+                    } else {
+                        bus::Op::Write
+                    }),
+                    DebugEdit::BusSignal { signal, active } => match signal {
+                        BusSignal::Sync => machine.bus_mut().set_sync(active),
+                        BusSignal::Rdy => machine.bus_mut().set_rdy(active),
+                        BusSignal::Irq => machine.bus_mut().set_irq(active),
+                        BusSignal::Nmi => machine.bus_mut().set_nmi(active),
+                        BusSignal::Res => machine.bus_mut().set_res(active),
+                        BusSignal::So => machine.bus_mut().set_so(active),
+                    },
+                    DebugEdit::Poke {
+                        space,
+                        address,
+                        value,
+                    } => {
+                        let written = match space {
+                            MemorySpace::Ram => machine.ram_mut().poke(address, value),
+                            MemorySpace::Rom => machine.rom_mut().poke(address, value),
+                            MemorySpace::Mapped => machine.poke(address, value),
+                        };
+                        written.ok_or(if space == MemorySpace::Mapped {
+                            DebugError::PokeUnsupported(address)
+                        } else {
+                            DebugError::MemoryOutOfBounds { space, address }
+                        })?;
+                    }
+                }
             }
         }
         Ok(())
@@ -779,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_edits_are_pause_guarded_and_never_mutate_the_machine() {
+    fn edits_require_pause_and_do_not_mutate_a_running_or_stepping_machine() {
         let (mut machine, mut debugger) = setup(&[0xea]);
         let mut edits = vec![
             DebugEdit::Pc(0xabcd),
@@ -843,19 +924,13 @@ mod tests {
         let frame_cycle = machine.frame_cycle();
         for mode in [
             ExecutionState::Running,
-            ExecutionState::Paused(StopReason::User),
             ExecutionState::Stepping(StepKind::Instruction),
         ] {
             debugger.execution = mode;
             for &edit in &edits {
-                let expected = if debugger.is_paused() {
-                    DebugError::WriteUnsupported
-                } else {
-                    DebugError::EditRequiresPause
-                };
                 assert_eq!(
                     debugger.command(&mut machine, DebugCommand::Edit(edit)),
-                    Err(expected)
+                    Err(DebugError::EditRequiresPause)
                 );
                 assert_eq!(debugger.state(), mode);
                 let after = debugger.snapshot(&machine);
@@ -869,6 +944,383 @@ mod tests {
                 assert_eq!(machine.rom()[..], rom);
             }
         }
+    }
+
+    #[test]
+    fn pc_edits_require_boundaries_and_next_step_uses_the_new_address() {
+        let (mut machine, mut debugger) = setup(&[0xa9, 0x42]);
+        machine.load_ram_direct(0x900, &[0xea]).unwrap();
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        debugger
+            .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(0x900)))
+            .unwrap();
+        let after = debugger.snapshot(&machine);
+        assert_eq!(after.registers.pc, 0x900);
+        assert_eq!(after.instruction_address, Some(0x900));
+        assert_eq!(after.code_rows[0].address, 0x900);
+        assert_eq!(after.bus, before.bus);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
+            .unwrap();
+        assert_eq!(debugger.advance(&mut machine).cycles, 2);
+        assert_eq!(machine.cpu().registers().pc(), 0x901);
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Cycle))
+            .unwrap();
+        debugger.advance(&mut machine);
+        for state in [State::Run, State::Reset, State::Halt] {
+            match state {
+                State::Run => {}
+                State::Reset => machine.reset(),
+                State::Halt => machine.cpu_mut().halt(),
+            }
+            let before = debugger.snapshot(&machine);
+            let frame_cycle = machine.frame_cycle();
+            assert_eq!(
+                debugger.command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(0xabcd))),
+                Err(DebugError::PcRequiresInstructionBoundary)
+            );
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+            assert_eq!(after.cpu_state, before.cpu_state);
+            assert_eq!(after.half_cycle, before.half_cycle);
+            assert_eq!(after.instruction_address, before.instruction_address);
+            assert_eq!(after.total_cycles, before.total_cycles);
+            assert_eq!(machine.frame_cycle(), frame_cycle);
+        }
+    }
+
+    #[test]
+    fn mapped_pokes_dispatch_to_storage_without_clocking_or_io_side_effects() {
+        use grok_apple2_core::peripheral::disk::ControllerCard;
+
+        let (mut machine, mut debugger) = setup(&[0xea]);
+        machine.insert_peripheral(
+            Box::new(ControllerCard::new(
+                [0xea; 0x100],
+                settings::CPU_CLK_SPEED as usize,
+            )),
+            6,
+        );
+        machine.input(b'A', false, false);
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        for (address, value) in [
+            (0x20, 0xa7),
+            (0xbfff, 0xb6),
+            (0xc000, 0xc2),
+            (0xd000, 0xc5),
+            (0xffff, 0xd4),
+            (0xc6aa, 0x5a),
+        ] {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Poke {
+                        space: MemorySpace::Mapped,
+                        address,
+                        value,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(machine.peek(address), Some(value));
+        }
+        let ram = machine.ram()[..].to_vec();
+        let rom = machine.rom()[..].to_vec();
+        for address in [0xc010, 0xc030, 0xc050, 0xc0e0, 0xcfff] {
+            assert_eq!(
+                debugger.command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Poke {
+                        space: MemorySpace::Mapped,
+                        address,
+                        value: 0xff,
+                    })
+                ),
+                Err(DebugError::PokeUnsupported(address))
+            );
+        }
+        let after = debugger.snapshot(&machine);
+        assert_eq!(after.registers, before.registers);
+        assert_eq!(after.bus, before.bus);
+        assert_eq!(after.half_cycle, before.half_cycle);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(after.total_instructions, before.total_instructions);
+        assert_eq!(after.total_frames, before.total_frames);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+        assert_eq!(machine.peek(0xc000), Some(0xc2));
+        assert_eq!(machine.ram()[..], ram);
+        assert_eq!(machine.rom()[..], rom);
+        assert_eq!(machine.peek(0xc6aa), Some(0x5a));
+    }
+
+    #[test]
+    fn mapped_pokes_follow_language_card_write_mapping_and_physical_rom_bypasses_it() {
+        let (mut machine, mut debugger) = setup(&[0xad, 0x83, 0xc0, 0xad, 0x83, 0xc0]);
+        machine.insert_peripheral(Box::new(LanguageCard::new()), 0);
+        for _ in 0..2 {
+            debugger
+                .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
+                .unwrap();
+            debugger.advance(&mut machine);
+        }
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        for (space, address, value) in [
+            (MemorySpace::Mapped, 0xd000, 0x55),
+            (MemorySpace::Rom, 0xd000, 0xa7),
+        ] {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Poke {
+                        space,
+                        address,
+                        value,
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(machine.peek(0xd000), Some(0x55));
+        assert_eq!(machine.rom().peek(0xd000), Some(0xa7));
+        assert_eq!(
+            debugger.command(
+                &mut machine,
+                DebugCommand::Edit(DebugEdit::Poke {
+                    space: MemorySpace::Mapped,
+                    address: 0xc080,
+                    value: 0,
+                })
+            ),
+            Err(DebugError::PokeUnsupported(0xc080))
+        );
+        debugger
+            .command(
+                &mut machine,
+                DebugCommand::Edit(DebugEdit::Poke {
+                    space: MemorySpace::Mapped,
+                    address: 0xd001,
+                    value: 0x66,
+                }),
+            )
+            .unwrap();
+        assert_eq!(machine.peek(0xd000), Some(0x55));
+        assert_eq!(machine.peek(0xd001), Some(0x66));
+        assert_eq!(machine.rom().peek(0xd001), Some(0xea));
+        let after = debugger.snapshot(&machine);
+        assert_eq!(after.registers, before.registers);
+        assert_eq!(after.bus, before.bus);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+    }
+
+    #[test]
+    fn paused_register_and_flag_edits_apply_without_advancing_the_instruction() {
+        let (mut machine, mut debugger) = setup(&[0xa9, 0x42]);
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Cycle))
+            .unwrap();
+        debugger.advance(&mut machine);
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        for (register, value) in [
+            (ByteRegister::S, 0x80),
+            (ByteRegister::A, 0x11),
+            (ByteRegister::X, 0x22),
+            (ByteRegister::Y, 0x33),
+            (ByteRegister::P, 0xa5),
+        ] {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Register { register, value }),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            debugger.snapshot(&machine).registers,
+            RegisterSnapshot {
+                pc: before.registers.pc,
+                s: 0x80,
+                a: 0x11,
+                x: 0x22,
+                y: 0x33,
+                p: 0xa5,
+            }
+        );
+        let mut expected = 0xa5_u8;
+        for (flag, mask) in [
+            (StatusFlag::N, 0x80),
+            (StatusFlag::V, 0x40),
+            (StatusFlag::E, 0x20),
+            (StatusFlag::B, 0x10),
+            (StatusFlag::D, 0x08),
+            (StatusFlag::I, 0x04),
+            (StatusFlag::Z, 0x02),
+            (StatusFlag::C, 0x01),
+        ] {
+            for active in [false, true] {
+                debugger
+                    .command(
+                        &mut machine,
+                        DebugCommand::Edit(DebugEdit::StatusFlag { flag, active }),
+                    )
+                    .unwrap();
+                if active {
+                    expected |= mask;
+                } else {
+                    expected &= !mask;
+                }
+                assert_eq!(machine.cpu().registers().p().bits(), expected);
+            }
+        }
+        let after = debugger.snapshot(&machine);
+        assert_eq!(after.execution, before.execution);
+        assert_eq!(after.cpu_state, before.cpu_state);
+        assert_eq!(after.half_cycle, before.half_cycle);
+        assert_eq!(after.instruction_address, before.instruction_address);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(after.total_instructions, before.total_instructions);
+        assert_eq!(after.total_frames, before.total_frames);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+    }
+
+    #[test]
+    fn paused_bus_edits_apply_without_clocking_or_writing_memory() {
+        let (mut machine, mut debugger) = setup(&[0xea]);
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        let reset_edge = machine.bus().res_edge();
+        for edit in [
+            DebugEdit::BusAddress(0x20),
+            DebugEdit::BusData(0x5a),
+            DebugEdit::BusRead(false),
+        ] {
+            debugger
+                .command(&mut machine, DebugCommand::Edit(edit))
+                .unwrap();
+        }
+        let signals = [
+            BusSignal::Sync,
+            BusSignal::Rdy,
+            BusSignal::Irq,
+            BusSignal::Nmi,
+            BusSignal::Res,
+            BusSignal::So,
+        ];
+        for signal in signals {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::BusSignal {
+                        signal,
+                        active: true,
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            debugger.snapshot(&machine).bus,
+            BusSnapshot {
+                address: 0x20,
+                data: 0x5a,
+                reading: false,
+                sync: true,
+                rdy: true,
+                irq: true,
+                nmi: true,
+                res: true,
+                so: true,
+            }
+        );
+        for signal in signals {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::BusSignal {
+                        signal,
+                        active: false,
+                    }),
+                )
+                .unwrap();
+        }
+        debugger
+            .command(&mut machine, DebugCommand::Edit(DebugEdit::BusRead(true)))
+            .unwrap();
+        let after = debugger.snapshot(&machine);
+        assert!(after.bus.reading);
+        assert!(!after.bus.sync && !after.bus.rdy && !after.bus.irq);
+        assert!(!after.bus.nmi && !after.bus.res && !after.bus.so);
+        assert_eq!(after.registers, before.registers);
+        assert_eq!(after.half_cycle, before.half_cycle);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(after.total_instructions, before.total_instructions);
+        assert_eq!(after.total_frames, before.total_frames);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+        assert_eq!(machine.bus().res_edge(), reset_edge);
+        assert_eq!(machine.ram().peek(0x20), Some(0));
+    }
+
+    #[test]
+    fn paused_physical_pokes_use_cpu_addresses_and_reject_out_of_bounds() {
+        let (mut machine, mut debugger) = setup(&[0xea]);
+        let before = debugger.snapshot(&machine);
+        let frame_cycle = machine.frame_cycle();
+        for (space, address, value) in [
+            (MemorySpace::Ram, 0x0000, 0xa7),
+            (MemorySpace::Ram, 0xbfff, 0xb6),
+            (MemorySpace::Rom, 0xd000, 0xc5),
+            (MemorySpace::Rom, 0xffff, 0xd4),
+        ] {
+            debugger
+                .command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Poke {
+                        space,
+                        address,
+                        value,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(
+                DebugController::read_memory(&machine, space, address, 1),
+                [Some(value)]
+            );
+        }
+        let ram = machine.ram()[..].to_vec();
+        let rom = machine.rom()[..].to_vec();
+        for (space, address) in [
+            (MemorySpace::Ram, 0xc000),
+            (MemorySpace::Ram, 0xffff),
+            (MemorySpace::Rom, 0x0000),
+            (MemorySpace::Rom, 0xcfff),
+        ] {
+            assert_eq!(
+                debugger.command(
+                    &mut machine,
+                    DebugCommand::Edit(DebugEdit::Poke {
+                        space,
+                        address,
+                        value: 0xff
+                    }),
+                ),
+                Err(DebugError::MemoryOutOfBounds { space, address })
+            );
+        }
+        let after = debugger.snapshot(&machine);
+        assert_eq!(after.registers, before.registers);
+        assert_eq!(after.bus, before.bus);
+        assert_eq!(after.half_cycle, before.half_cycle);
+        assert_eq!(after.total_cycles, before.total_cycles);
+        assert_eq!(after.total_instructions, before.total_instructions);
+        assert_eq!(after.total_frames, before.total_frames);
+        assert_eq!(machine.frame_cycle(), frame_cycle);
+        assert_eq!(machine.ram()[..], ram);
+        assert_eq!(machine.rom()[..], rom);
     }
 
     #[test]
@@ -915,6 +1367,18 @@ mod tests {
             None
         }
         fn peek_inh(&self, _: u16) -> Option<u8> {
+            None
+        }
+        fn poke_rom(&mut self, _: u16, _: u8) -> Option<()> {
+            None
+        }
+        fn poke_io(&mut self, _: u16, _: u8) -> Option<()> {
+            None
+        }
+        fn poke_strobe(&mut self, _: u16, _: u8) -> Option<()> {
+            None
+        }
+        fn poke_inh(&mut self, _: u16, _: u8) -> Option<()> {
             None
         }
     }
