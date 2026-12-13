@@ -2,6 +2,8 @@ mod app;
 mod audio;
 mod binary;
 mod cli;
+mod debug_ui;
+mod debugger;
 mod gui;
 mod input;
 mod serial;
