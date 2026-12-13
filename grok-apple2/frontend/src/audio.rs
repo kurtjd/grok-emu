@@ -33,11 +33,22 @@ impl CpalAudio {
     /// Push a frame's worth of square-wave polarity samples into the ring buffer
     /// that the cpal output stream drains on its own thread.
     pub fn push_samples(&mut self, samples: &[bool]) {
+        self.push_with_stride(samples, self.speed.load(Ordering::Relaxed).max(1) as usize);
+    }
+
+    pub fn push_step_samples(&mut self, samples: &[bool]) {
+        self.push_with_stride(samples, 1);
+    }
+
+    pub fn clear(&mut self) {
+        self.ring.lock().unwrap().clear();
+    }
+
+    fn push_with_stride(&mut self, samples: &[bool], stride: usize) {
         // Keep every `stride`th sample: at 1x that's all of them; at Nx it drops
         // the extra samples fast-forward produces so playback speeds up in pitch
         // rather than flooding the ring. A square-wave beeper doesn't care about
         // the sub-sample jitter this adds at frame boundaries.
-        let stride = self.speed.load(Ordering::Relaxed).max(1) as usize;
         let mut ring = self.ring.lock().unwrap();
         let room = AUDIO_BUF_MAX.saturating_sub(ring.len());
         ring.extend(
@@ -47,6 +58,27 @@ impl CpalAudio {
                 .take(room)
                 .map(|&high| if high { SAMPLE_VOLUME } else { -SAMPLE_VOLUME }),
         );
+    }
+}
+
+/// Tracks discarded samples in the core's cumulative, per-frame audio buffer.
+#[derive(Default)]
+pub struct FrameAudioCursor {
+    skipped: usize,
+}
+
+impl FrameAudioCursor {
+    pub fn discard_before(&mut self, frame_cycle: u16) {
+        // The core resets the sample clock each frame and uses this integer clock divider.
+        let cycles_per_sample = (settings::CPU_CLK_SPEED / settings::SAMPLE_RATE) as usize;
+        self.skipped = usize::from(frame_cycle) / cycles_per_sample;
+    }
+
+    pub fn take_remaining<'a>(&mut self, samples: &'a [bool]) -> &'a [bool] {
+        let start = std::mem::take(&mut self.skipped);
+        samples
+            .get(start..)
+            .expect("audio cursor must remain within the frame's sample buffer")
     }
 }
 
@@ -128,6 +160,7 @@ pub fn init_audio() -> (CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>
         cpal::SampleFormat::F32 => {
             build_stream::<f32>(&device, &config, ring.clone(), muted.clone())
         }
+
         cpal::SampleFormat::I16 => {
             build_stream::<i16>(&device, &config, ring.clone(), muted.clone())
         }
@@ -147,4 +180,49 @@ pub fn init_audio() -> (CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>
         muted,
         speed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_steps_discard_earlier_samples_without_replaying_them_on_frame_completion() {
+        let mut machine = Apple2::new([0xea; 0x3000], [0; 0x800]);
+        machine.reset();
+        let mut cursor = FrameAudioCursor::default();
+        let divider = settings::CPU_CLK_SPEED / settings::SAMPLE_RATE;
+        for _ in 0..divider * 3 {
+            machine.step_cycle();
+        }
+        cursor.discard_before(machine.frame_cycle());
+        while !machine.step_cycle() {}
+        let frame = machine.render_frame();
+        assert_eq!(
+            cursor.take_remaining(frame.audio).len(),
+            frame.audio.len() - 3
+        );
+        while !machine.step_cycle() {}
+        let frame = machine.render_frame();
+        assert_eq!(cursor.take_remaining(frame.audio).len(), frame.audio.len());
+        cursor.discard_before(100);
+        cursor.discard_before(0);
+        assert_eq!(cursor.take_remaining(frame.audio).len(), frame.audio.len());
+    }
+
+    #[test]
+    fn frame_step_audio_is_not_fast_forwarded_and_pause_clears_queued_samples() {
+        let ring = Arc::new(Mutex::new(VecDeque::new()));
+        let mut audio = CpalAudio {
+            ring: ring.clone(),
+            speed: Arc::new(AtomicU32::new(4)),
+        };
+        let samples = [true, false, true, false, true, false, true, false];
+        audio.push_samples(&samples);
+        assert_eq!(ring.lock().unwrap().len(), 2);
+        audio.clear();
+        assert!(ring.lock().unwrap().is_empty());
+        audio.push_step_samples(&samples);
+        assert_eq!(ring.lock().unwrap().len(), samples.len());
+    }
 }

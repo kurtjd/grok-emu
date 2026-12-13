@@ -84,8 +84,8 @@ pub enum UiAction {
     Reset,
     /// Cold boot: power the machine off and back on (clears RAM, etc.).
     PowerCycle,
-    /// Freeze/unfreeze emulation (the display keeps showing the last frame).
-    TogglePause,
+    /// Show/hide the debugger without changing execution state.
+    ToggleDebugger,
     /// Toggle 4x fast-forward emulation.
     ToggleFastForward,
     /// Silence/unsilence the emulated speaker without stopping emulation.
@@ -119,6 +119,7 @@ pub enum UiAction {
 pub struct ToolbarState {
     /// Emulation is frozen.
     pub paused: bool,
+    pub debugger_open: bool,
     /// Fast-forward (Nx) is active.
     pub fast_forward: bool,
     /// Audio output is muted.
@@ -259,9 +260,9 @@ pub fn menu_bar(
 
             // All action icons live on the far right, away from the config menus.
             // Added right-to-left, so the machine controls (reset, power cycle) sit
-            // on the far edge, with a separator keeping them clear of the playback
-            // toggles (pause, fast-forward, mute) to their left. Labels swap to
-            // reflect current state; the F2/F3/F5/F6/F7 shortcuts are handled
+            // on the far edge, with a separator keeping them clear of the
+            // debugger and playback controls to their left. Labels swap to
+            // reflect current state; the F2/F3/F4/F5/F6/F7 shortcuts are handled
             // host-side in `input`.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // NOTE: egui bundles its own fonts and only renders glyphs with
@@ -302,8 +303,8 @@ pub fn menu_bar(
 
                 ui.separator();
 
-                // The playback toggles (fast-forward, pause) form their own group
-                // to the left of the separator. Fast-forward stays highlighted
+                // Fast-forward and the debugger form their own group.
+                // Fast-forward stays highlighted
                 // (`selected`) while active so the icon reflects whether we're
                 // fast-forwarding without needing a second glyph.
                 let ff_hint = if state.fast_forward {
@@ -319,18 +320,51 @@ pub fn menu_bar(
                     action = Some(UiAction::ToggleFastForward);
                 }
 
-                let (play_icon, play_hint) = if state.paused {
-                    ("\u{25B6}", "Resume (F5)")
-                } else {
-                    ("\u{23F8}", "Pause (F5)")
-                };
-                if ui.button(play_icon).on_hover_text(play_hint).clicked() {
-                    action = Some(UiAction::TogglePause);
+                if debugger_button(ui, state.debugger_open, state.paused).clicked() {
+                    action = Some(UiAction::ToggleDebugger);
                 }
             });
         });
 
     action
+}
+
+fn debugger_button(ui: &mut egui::Ui, open: bool, paused: bool) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new("")
+            .selected(open)
+            .min_size(egui::vec2(22.0, ui.spacing().interact_size.y)),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Debugger")
+    });
+    if ui.is_rect_visible(response.rect) {
+        // Keep the icon independent of emoji/font coverage.
+        let color = if paused {
+            crate::debug_ui::CHANGED
+        } else {
+            ui.style().interact(&response).text_color()
+        };
+        let scale = response.rect.width().min(response.rect.height()) / 20.0;
+        let center = response.rect.center();
+        let point = |x, y| center + egui::vec2(x, y) * scale;
+        let stroke = egui::Stroke::new(1.2 * scale, color);
+        let painter = ui.painter();
+        for y in [-2.0, 1.0, 4.0] {
+            for side in [-1.0, 1.0] {
+                painter.line_segment([point(side * 3.0, y), point(side * 7.0, y - 1.0)], stroke);
+            }
+        }
+        painter.line_segment([point(-1.0, -5.0), point(-3.0, -8.0)], stroke);
+        painter.line_segment([point(1.0, -5.0), point(3.0, -8.0)], stroke);
+        painter.circle_filled(point(0.0, 1.0), 4.0 * scale, color);
+        painter.circle_filled(point(0.0, -4.0), 2.0 * scale, color);
+    }
+    response.on_hover_text(if paused {
+        "Debugger (F4)\nPaused - resume with F5"
+    } else {
+        "Debugger (F4)\nPause with F5"
+    })
 }
 
 /// Render the port-choice submenu shown when inserting a Super Serial Card.
@@ -438,4 +472,41 @@ fn serial_config_menu(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawn_debugger_icon_remains_a_clickable_button() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            rect = debugger_button(ui, false, true).rect;
+        });
+        let mut clicked = false;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton {
+                        pos: rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| clicked |= debugger_button(ui, false, true).clicked(),
+        );
+        assert!(clicked);
+    }
 }

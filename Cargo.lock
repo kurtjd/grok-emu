@@ -1540,6 +1540,7 @@ dependencies = [
  "clap",
  "cpal",
  "eframe",
+ "grok-6502",
  "grok-apple2-core",
  "image",
  "rfd",

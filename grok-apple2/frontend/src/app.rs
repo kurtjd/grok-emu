@@ -1,6 +1,8 @@
-use crate::audio::{self, CpalAudio, Machine};
+use crate::audio::{self, CpalAudio, FrameAudioCursor, Machine};
 use crate::binary::{BinaryLoadAction, BinaryLoadDialog};
 use crate::cli::StartupBinary;
+use crate::debug_ui::DebugUi;
+use crate::debugger::{DebugCommand, DebugController, ExecutionState, StepKind, StopReason};
 use crate::gui::{self, CardKind, ScreenAspect, SerialConfig, SerialPortSource, UiAction};
 use crate::input;
 use crate::serial::StdSerialPort;
@@ -37,6 +39,8 @@ const FS_TOAST_FADE: f32 = 0.6;
 
 pub struct App {
     apple2: Machine,
+    debugger: DebugController,
+    debug_ui: DebugUi,
     display: Display,
     next_frame: Instant,
     // Frontend-side mirror of which card occupies each slot, used to label the
@@ -57,16 +61,14 @@ pub struct App {
     // the ring buffer drained by the live output stream. Owned by the app (not the
     // machine), so it survives a power cycle without needing to be reattached.
     audio: CpalAudio,
+    audio_cursor: FrameAudioCursor,
     // Mutes the audio output stream when set. Lives in the (never-rebuilt) output
     // stream, so muting persists across power cycles.
     audio_muted: std::sync::Arc<AtomicBool>,
     // Emulation speed factor (1 = normal, N = Nx fast-forward): the number of
-    // `run_frame` calls per displayed frame. Shared with the audio sink so it can
+    // emulated frames per displayed frame. Shared with the audio sink so it can
     // decimate samples to match (sped-up "chipmunk" audio).
     speed: std::sync::Arc<AtomicU32>,
-    // When true, emulation is frozen: `run_frame` is skipped so the display holds
-    // the last frame and the audio ring drains to silence.
-    paused: bool,
     binary_dialog: Option<BinaryLoadDialog>,
     // How the emulated display is fitted to the window (square pixels vs 4:3).
     aspect: ScreenAspect,
@@ -97,6 +99,8 @@ impl App {
 
         Ok(App {
             apple2,
+            debugger: DebugController::default(),
+            debug_ui: DebugUi::default(),
             display: Display::new(&cc.egui_ctx),
             next_frame: Instant::now(),
             slots,
@@ -104,9 +108,9 @@ impl App {
             disk_images,
             serial,
             audio,
+            audio_cursor: FrameAudioCursor::default(),
             audio_muted,
             speed,
-            paused: false,
             binary_dialog: None,
             aspect: ScreenAspect::default(),
             was_fullscreen: false,
@@ -122,16 +126,104 @@ impl App {
     /// audio sink lives in the app, so it keeps playing without being touched.
     fn power_cycle(&mut self) {
         self.apple2 = build_machine(&self.slots, &self.serial, &self.disk_images);
+        self.debugger.power_cycled();
+        self.audio.clear();
+        self.audio_cursor = FrameAudioCursor::default();
+        self.display.update(self.apple2.render_frame().video);
         self.next_frame = Instant::now();
     }
 
-    /// Freeze or resume emulation. When resuming, the frame clock is reset to now
-    /// so the machine picks up from the current frame instead of stampeding
-    /// through a backlog of "missed" frames accrued while paused.
-    fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
-        if !paused {
-            self.next_frame = Instant::now();
+    fn debug_command(&mut self, command: DebugCommand, ctx: &egui::Context) {
+        match self.debugger.command(&mut self.apple2, command) {
+            Ok(()) => {
+                self.debug_ui.command_error = None;
+                if matches!(
+                    command,
+                    DebugCommand::Pause
+                        | DebugCommand::Resume
+                        | DebugCommand::Reset
+                        | DebugCommand::Step(_)
+                ) {
+                    self.audio_cursor.discard_before(self.apple2.frame_cycle());
+                    if command != DebugCommand::Step(StepKind::Frame) {
+                        self.audio.clear();
+                    }
+                    self.next_frame = Instant::now();
+                }
+                if matches!(command, DebugCommand::Step(_)) {
+                    self.debug_ui.open = true;
+                }
+            }
+            Err(error) => {
+                self.debug_ui.command_error = Some(error.to_string());
+                self.debug_ui.open = true;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn toggle_pause(&mut self, ctx: &egui::Context) {
+        self.debug_command(
+            if self.debugger.is_paused() {
+                DebugCommand::Resume
+            } else {
+                DebugCommand::Pause
+            },
+            ctx,
+        );
+    }
+
+    fn advance_emulation(&mut self) {
+        if self.binary_dialog.is_some() || self.debugger.is_paused() {
+            return;
+        }
+        let running = self.debugger.is_running();
+        if running && Instant::now() < self.next_frame {
+            return;
+        }
+        let frames = if running {
+            self.speed.load(Ordering::Relaxed).max(1)
+        } else {
+            1
+        };
+        for index in 0..frames {
+            let mode = self.debugger.state();
+            let result = self.debugger.advance(&mut self.apple2);
+            let play_audio = matches!(
+                mode,
+                ExecutionState::Running | ExecutionState::Stepping(StepKind::Frame)
+            );
+            if result.cycles > 0 || result.stopped.is_some() {
+                let frame = self.apple2.render_frame();
+                if play_audio && result.frame_complete {
+                    let samples = self.audio_cursor.take_remaining(frame.audio);
+                    if running {
+                        self.audio.push_samples(samples);
+                    } else {
+                        self.audio.push_step_samples(samples);
+                    }
+                }
+                if !running || index + 1 == frames || result.stopped.is_some() {
+                    self.display.update(frame.video);
+                }
+            }
+            if !play_audio || matches!(result.stopped, Some(StopReason::Breakpoint(_))) {
+                self.audio_cursor.discard_before(self.apple2.frame_cycle());
+            }
+            if matches!(result.stopped, Some(StopReason::Breakpoint(_))) {
+                self.debug_ui.open = true;
+                self.audio.clear();
+            }
+            if result.stopped.is_some() {
+                break;
+            }
+        }
+        if running {
+            self.next_frame += FRAME_TIME;
+            let now = Instant::now();
+            if self.next_frame < now {
+                self.next_frame = now + FRAME_TIME;
+            }
         }
     }
 
@@ -225,7 +317,8 @@ impl App {
             &mut self.serial,
             &mut self.aspect,
             gui::ToolbarState {
-                paused: self.paused,
+                paused: self.debugger.is_paused(),
+                debugger_open: self.debug_ui.open,
                 fast_forward: self.speed.load(Ordering::Relaxed) != 1,
                 muted: self.audio_muted.load(Ordering::Relaxed),
                 fullscreen,
@@ -238,9 +331,9 @@ impl App {
     fn apply_action(&mut self, action: UiAction, ctx: &egui::Context, fullscreen: bool) {
         match action {
             UiAction::LoadBinary => self.open_binary(),
-            UiAction::Reset => self.apple2.reset(),
+            UiAction::Reset => self.debug_command(DebugCommand::Reset, ctx),
             UiAction::PowerCycle => self.power_cycle(),
-            UiAction::TogglePause => self.set_paused(!self.paused),
+            UiAction::ToggleDebugger => self.debug_ui.open = !self.debug_ui.open,
             UiAction::ToggleFastForward => self.toggle_fast_forward(),
             UiAction::ToggleFullscreen => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -476,13 +569,22 @@ impl eframe::App for App {
         let requests = if self.binary_dialog.is_some() {
             input::HostRequests::default()
         } else {
-            input::handle_input(&mut self.apple2, &ctx, self.paused)
+            input::handle_input(&mut self.apple2, &ctx, !self.debugger.is_running())
         };
+        if requests.reset {
+            self.debug_command(DebugCommand::Reset, &ctx);
+        }
         if requests.power_cycle {
             self.power_cycle();
         }
+        if requests.toggle_debugger {
+            self.debug_ui.open = !self.debug_ui.open;
+        }
         if requests.toggle_pause {
-            self.set_paused(!self.paused);
+            self.toggle_pause(&ctx);
+        }
+        if let Some(kind) = requests.step {
+            self.debug_command(DebugCommand::Step(kind), &ctx);
         }
         if requests.toggle_fast_forward {
             self.toggle_fast_forward();
@@ -497,33 +599,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
 
-        // Advance the emulation at a fixed 60 Hz regardless of how often eframe
-        // repaints (input events can trigger extra repaints). Skipped while
-        // paused so the machine freezes on the current frame. While
-        // fast-forwarding, run several frames per tick so emulated time advances
-        // faster; only the last frame is displayed.
-        if !self.paused && self.binary_dialog.is_none() && Instant::now() >= self.next_frame {
-            let steps = self.speed.load(Ordering::Relaxed).max(1);
-            // Run all but the last frame purely to advance state, but still push
-            // each frame's audio so fast-forward stays pitched up; only the final
-            // frame's video is drawn.
-            for _ in 1..steps {
-                let frame = self.apple2.step_frame();
-                self.audio.push_samples(frame.audio);
-            }
-            let frame = self.apple2.step_frame();
-            self.audio.push_samples(frame.audio);
-            self.display.update(frame.video);
+        self.advance_emulation();
 
-            self.next_frame += FRAME_TIME;
-            // If we've fallen behind, resync rather than trying to catch up forever.
-            let now = Instant::now();
-            if self.next_frame < now {
-                self.next_frame = now + FRAME_TIME;
-            }
-        }
-
-        if fullscreen {
+        if fullscreen && !self.debug_ui.any_open() {
             self.fullscreen_overlay(&ctx);
         } else {
             let action = egui::Panel::top("toolbar")
@@ -531,6 +609,14 @@ impl eframe::App for App {
                 .inner;
             if let Some(action) = action {
                 self.apply_action(action, &ctx, fullscreen);
+            }
+        }
+
+        if self.debug_ui.open {
+            let snapshot = self.debugger.snapshot(&self.apple2);
+            let commands = self.debug_ui.panel(ui, &snapshot, &self.apple2);
+            for command in commands {
+                self.debug_command(command, &ctx);
             }
         }
 
@@ -542,20 +628,32 @@ impl eframe::App for App {
             self.display.draw(ui);
         });
 
+        let commands = self
+            .debug_ui
+            .inspectors(&ctx, &self.apple2, self.debugger.is_paused());
+        for command in commands {
+            self.debug_command(command, &ctx);
+        }
         self.show_binary_dialog(&ctx);
 
         // Wake us up in time for the next emulated frame. While paused there's no
         // next frame, so we don't schedule a repaint: egui idles and repaints
         // only on interaction (which is how the Resume button stays responsive).
-        if !self.paused && self.binary_dialog.is_none() {
-            let wait = self.next_frame.saturating_duration_since(Instant::now());
-            ctx.request_repaint_after(wait);
+        if self.binary_dialog.is_none() {
+            match self.debugger.state() {
+                ExecutionState::Running => {
+                    let wait = self.next_frame.saturating_duration_since(Instant::now());
+                    ctx.request_repaint_after(wait);
+                }
+                ExecutionState::Stepping(_) => ctx.request_repaint(),
+                ExecutionState::Paused(_) => {}
+            }
         }
 
         // In fullscreen, keep repainting while the overlay could still be animating
         // toward hidden (or the hint is up), so the auto-hide and cursor-hide fire
         // even when emulation is paused.
-        if fullscreen {
+        if fullscreen && !self.debug_ui.any_open() {
             let idle = ctx.input(|i| i.pointer.time_since_last_movement());
             if idle < FS_REVEAL_SECS + FS_FADE_SECS + 0.1 || self.fullscreen_entered_at.is_some() {
                 ctx.request_repaint();
