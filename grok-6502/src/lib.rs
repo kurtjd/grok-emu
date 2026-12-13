@@ -122,9 +122,19 @@ impl Registers {
         self.pc
     }
 
+    /// Set the contents of the `PC` register (Program Counter).
+    pub fn set_pc(&mut self, pc: u16) {
+        self.pc = pc
+    }
+
     /// Return the contents of the `S` register (Stack Pointer).
     pub fn s(&self) -> u8 {
         self.s
+    }
+
+    /// Set the contents of the `S` register (Stack Pointer).
+    pub fn set_s(&mut self, s: u8) {
+        self.s = s
     }
 
     /// Return the contents of the `A` register (Accumulator).
@@ -132,14 +142,29 @@ impl Registers {
         self.a
     }
 
-    /// Return the contents of the `X` register.
+    /// Set the contents of the `A` register (Accumulator).
+    pub fn set_a(&mut self, a: u8) {
+        self.a = a
+    }
+
+    /// Return the contents of the `X` register (X Index).
     pub fn x(&self) -> u8 {
         self.x
     }
 
-    /// Return the contents of the `Y` register.
+    /// Set the contents of the `X` register (X Index).
+    pub fn set_x(&mut self, x: u8) {
+        self.x = x
+    }
+
+    /// Return the contents of the `Y` register (Y Index).
     pub fn y(&self) -> u8 {
         self.y
+    }
+
+    /// Set the contents of the `Y` register (Y Index).
+    pub fn set_y(&mut self, y: u8) {
+        self.y = y
     }
 
     /// Return the contents of the `P` register (Status Flags).
@@ -147,7 +172,14 @@ impl Registers {
         self.p
     }
 
-    /// Return a reference to the contents of the instruction register.
+    /// Set the contents of the `P` register (Status Flags).
+    pub fn set_p(&mut self, p: StatusFlags) {
+        self.p = p
+    }
+
+    /// Return a reference to the contents of the internal instruction register.
+    ///
+    /// **Note**: This is not an actual 6502 register, but is useful to callers.
     pub fn ir(&self) -> &Option<InstructionReg> {
         &self.internal.ir
     }
@@ -302,6 +334,11 @@ impl Cpu {
     /// Returns a reference to the [`Registers`] of the CPU.
     pub fn registers(&self) -> &Registers {
         &self.registers
+    }
+
+    /// Returns a mutable reference to the [`Registers`] of the CPU.
+    pub fn registers_mut(&mut self) -> &mut Registers {
+        &mut self.registers
     }
 
     /// Returns the half-cycle of the currently executing instruction of the CPU.

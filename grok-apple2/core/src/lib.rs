@@ -146,9 +146,19 @@ impl<'a> Apple2<'a> {
         &self.cpu
     }
 
+    /// Returns a mutable reference to the [`Cpu`] of the Apple II.
+    pub fn cpu_mut(&mut self) -> &mut Cpu {
+        &mut self.cpu
+    }
+
     /// Returns a reference to the [`Bus`] of the Apple II.
     pub fn bus(&self) -> &impl Bus {
         &self.bus
+    }
+
+    /// Returns a mutable reference to the [`Bus`] of the Apple II.
+    pub fn bus_mut(&mut self) -> &mut impl Bus {
+        &mut self.bus
     }
 
     /// Returns a reference to the [`Ram`] of the Apple II.
@@ -156,9 +166,19 @@ impl<'a> Apple2<'a> {
         &self.ram
     }
 
+    /// Returns a mutable reference to the [`Ram`] of the Apple II.
+    pub fn ram_mut(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
     /// Returns a reference to the [`Rom`] of the Apple II.
     pub fn rom(&self) -> &Rom {
         &self.rom
+    }
+
+    /// Returns a mutable reference to the [`Rom`] of the Apple II.
+    pub fn rom_mut(&mut self) -> &mut Rom {
+        &mut self.rom
     }
 
     /// Returns the cycle of the current frame.
@@ -269,7 +289,7 @@ impl<'a> Apple2<'a> {
     /// If the given address is within the peripheral space, the returned data depends on which,
     /// if any, peripheral owns the given address.
     ///
-    /// If the given address is within the ROM space, and a peripheral is inhibiting ROM, the
+    /// If the given address is within the ROM space, and a peripheral is read-inhibiting ROM, the
     /// peripheral card will have a chance to return data if it wishes instead of ROM.
     ///
     /// If you want to explicitly peek ROM or RAM, it may be better to call [`Self::rom`]
@@ -291,6 +311,33 @@ impl<'a> Apple2<'a> {
                 .peripherals
                 .peek_inh(addr)
                 .or_else(|| self.rom.peek(addr)),
+        }
+    }
+
+    /// Sets a byte at the given address, if any.
+    ///
+    /// This guarantees no side-effects (such as the toggling of soft-switches) and bypasses the bus.
+    ///
+    /// If the given address is within the peripheral space, the byte set depends on which,
+    /// if any, peripheral owns the given address.
+    ///
+    /// If the given address is within the ROM space, and a peripheral is write-inhibiting ROM, the
+    /// peripheral card will have a chance to set a byte if it wishes instead of ROM.
+    ///
+    /// If you want to explicitly poke ROM or RAM, it may be better to call [`Self::rom_mut`]
+    /// or [`Self::ram_mut`] respectively to avoid inhibition.
+    pub fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        match addr {
+            mem_map::RAM..mem_map::BUILTIN_IO => self.ram.poke(addr, data),
+            mem_map::BUILTIN_IO..mem_map::PERIPHERAL_IO => self.io.poke(addr, data),
+            mem_map::PERIPHERAL_IO..mem_map::ROM => self.peripherals.poke(addr, data),
+
+            // If a peripheral card is inhibiting ROM, we should poke there instead
+            // of motherboard ROM directly.
+            mem_map::ROM.. => self
+                .peripherals
+                .poke_inh(addr, data)
+                .or_else(|| self.rom.poke(addr, data)),
         }
     }
 

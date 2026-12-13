@@ -214,8 +214,8 @@ impl ControllerCard {
         }
     }
 
-    fn rom_read(&self, addr: u16) -> Option<u8> {
-        self.rom.get((addr & 0xFF) as usize).copied()
+    fn rom_addr_from(addr: u16) -> usize {
+        (addr & 0xFF) as usize
     }
 }
 
@@ -305,7 +305,7 @@ impl crate::peripheral::Peripheral for ControllerCard {
 
     fn io_select(&mut self, bus: &mut dyn Bus, _pins: &mut crate::peripheral::Pins) {
         bus.set_data(
-            self.rom_read(bus.addr())
+            self.peek_rom(bus.addr())
                 .expect("Will always be in bounds in normal execution"),
         );
     }
@@ -315,7 +315,13 @@ impl crate::peripheral::Peripheral for ControllerCard {
     }
 
     fn peek_rom(&self, addr: u16) -> Option<u8> {
-        self.rom_read(addr)
+        self.rom.get(Self::rom_addr_from(addr)).copied()
+    }
+
+    fn poke_rom(&mut self, addr: u16, data: u8) -> Option<()> {
+        self.rom
+            .get_mut(Self::rom_addr_from(addr))
+            .map(|byte| *byte = data)
     }
 
     fn peek_io(&self, _addr: u16) -> Option<u8> {
@@ -324,12 +330,27 @@ impl crate::peripheral::Peripheral for ControllerCard {
         None
     }
 
+    fn poke_io(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        // Revisit: Would it make sense to ever poke anything?
+        None
+    }
+
     fn peek_strobe(&self, _addr: u16) -> Option<u8> {
         // The disk controller never uses strobe
         None
     }
 
+    fn poke_strobe(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        // The disk controller never uses strobe
+        None
+    }
+
     fn peek_inh(&self, _addr: u16) -> Option<u8> {
+        // The disk controller never inhibits ROM
+        None
+    }
+
+    fn poke_inh(&mut self, _addr: u16, _data: u8) -> Option<()> {
         // The disk controller never inhibits ROM
         None
     }

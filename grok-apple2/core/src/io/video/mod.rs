@@ -187,6 +187,10 @@ impl Video {
         None
     }
 
+    pub(crate) fn poke(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        None
+    }
+
     pub(crate) fn render(&mut self) -> &[u32] {
         self.renderer.render(&self.frame.buf)
     }

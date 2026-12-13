@@ -47,6 +47,10 @@ impl Speaker {
         None
     }
 
+    pub(crate) fn poke(&mut self, _addr: u16, _data: u8) -> Option<()> {
+        None
+    }
+
     pub(crate) fn samples(&mut self) -> &[bool] {
         &self.samples
     }

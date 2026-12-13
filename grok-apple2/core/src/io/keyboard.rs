@@ -63,6 +63,16 @@ impl Keyboard {
         }
     }
 
+    pub(crate) fn poke(&mut self, addr: u16, data: u8) -> Option<()> {
+        match (addr >> 4) & 0xF {
+            DATA => {
+                self.data = data;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     fn is_valid_key(&self, ascii: u8) -> bool {
         matches!(ascii, b' '..=b'^' | b'_' | BACKSPACE | RETURN | ESCAPE)
     }
