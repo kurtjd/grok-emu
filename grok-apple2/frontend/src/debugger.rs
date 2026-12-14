@@ -5,14 +5,11 @@
 use grok_6502::{
     State, StatusFlags,
     bus::{self, Bus},
+    disassembler::Disassembler,
 };
 use grok_apple2_core::{Apple2, settings};
 use std::collections::BTreeMap;
 use std::fmt;
-
-const CODE_ROWS: u16 = 6;
-// Temporary byte windows, not decoded instruction boundaries.
-const CODE_ROW_BYTES: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepKind {
@@ -195,12 +192,16 @@ pub enum PreviewKind {
     Halted,
 }
 
-/// A memory-mapped code row, with optional decoded text for future disassembly.
+/// A CPU-mapped instruction row; decoded text is absent if any instruction byte is unreadable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRow {
     pub address: u16,
     pub bytes: Vec<Option<u8>>,
     pub disassembly: Option<String>,
+}
+
+pub(crate) fn byte_text(byte: Option<u8>) -> String {
+    byte.map_or_else(|| "??".to_owned(), |byte| format!("{byte:02X}"))
 }
 
 #[derive(Clone, Debug)]
@@ -215,7 +216,6 @@ pub struct DebugSnapshot {
     pub instruction_boundary: bool,
     pub instruction_address: Option<u16>,
     pub preview_kind: PreviewKind,
-    pub code_rows: Vec<CodeRow>,
     pub bus: BusSnapshot,
     pub breakpoints: Vec<(u16, bool)>,
 }
@@ -496,6 +496,50 @@ impl DebugController {
             .collect()
     }
 
+    pub(crate) fn code_rows(machine: &Apple2<'_>, mut address: u16, count: usize) -> Vec<CodeRow> {
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut bytes = Vec::with_capacity(3);
+            let mut binary = Vec::with_capacity(3);
+            let mut decoded = None;
+            // Read only until the core disassembler has a complete instruction.
+            for offset in 0..3 {
+                let byte = machine.peek(address.wrapping_add(offset));
+                bytes.push(byte);
+                let Some(byte) = byte else {
+                    break;
+                };
+                binary.push(byte);
+                if let Some(opcode) = Disassembler::disassemble(address, &binary)
+                    .opcodes
+                    .into_iter()
+                    .next()
+                {
+                    decoded = Some(opcode);
+                    break;
+                }
+            }
+            let Some(opcode) = decoded else {
+                rows.push(CodeRow {
+                    address,
+                    bytes,
+                    disassembly: None,
+                });
+                // Do not guess the next boundary after an unreadable instruction.
+                break;
+            };
+            let length =
+                u16::try_from(opcode.length).expect("6502 instruction lengths fit in 16 bits");
+            address = opcode.address.wrapping_add(length);
+            rows.push(CodeRow {
+                address: opcode.address,
+                bytes,
+                disassembly: Some(opcode.text),
+            });
+        }
+        rows
+    }
+
     pub fn snapshot(&self, machine: &Apple2<'_>) -> DebugSnapshot {
         let cpu = machine.cpu();
         let registers = cpu.registers();
@@ -539,24 +583,6 @@ impl DebugController {
             instruction_boundary: cpu.is_instruction_boundary(),
             instruction_address,
             preview_kind,
-            code_rows: match instruction_address {
-                Some(start) => (0..CODE_ROWS)
-                    .map(|row| {
-                        let address = start.wrapping_add(row * CODE_ROW_BYTES);
-                        CodeRow {
-                            address,
-                            bytes: Self::read_memory(
-                                machine,
-                                MemorySpace::Mapped,
-                                address,
-                                CODE_ROW_BYTES,
-                            ),
-                            disassembly: None,
-                        }
-                    })
-                    .collect(),
-                None => Vec::new(),
-            },
             bus: BusSnapshot {
                 address: bus.addr(),
                 data: bus.data(),
@@ -595,28 +621,38 @@ mod tests {
         (machine, debugger)
     }
 
+    fn code_rows(machine: &Apple2<'_>, debugger: &DebugController) -> Vec<CodeRow> {
+        match debugger.snapshot(machine).instruction_address {
+            Some(address) => DebugController::code_rows(machine, address, 6),
+            None => Vec::new(),
+        }
+    }
+
     #[test]
-    fn code_rows_follow_the_instruction_start_in_forward_three_byte_chunks() {
+    fn code_rows_decode_forward_from_the_current_or_next_instruction() {
         let program = [
             0xad, 0x34, 0x12, 0xa9, 0x42, 0xea, 0x4c, 0x00, 0x08, 0x20, 0x10, 0x30, 0xa2, 0x11,
             0x60, 0xd0, 0xfc, 0x00,
         ];
         let (mut machine, mut debugger) = setup(&program);
-        let snapshot = debugger.snapshot(&machine);
+        let rows = code_rows(&machine, &debugger);
         assert_eq!(
-            snapshot
-                .code_rows
-                .iter()
-                .map(|row| row.address)
-                .collect::<Vec<_>>(),
-            [0x800, 0x803, 0x806, 0x809, 0x80c, 0x80f],
+            rows.iter().map(|row| row.address).collect::<Vec<_>>(),
+            [0x800, 0x803, 0x805, 0x806, 0x809, 0x80c],
         );
-        for (row, bytes) in snapshot.code_rows.iter().zip(program.chunks(3)) {
+        for (row, (bytes, text)) in rows.iter().zip([
+            (&program[0..3], "LDA $1234"),
+            (&program[3..5], "LDA #$42"),
+            (&program[5..6], "NOP"),
+            (&program[6..9], "JMP $0800"),
+            (&program[9..12], "JSR $3010"),
+            (&program[12..14], "LDX #$11"),
+        ]) {
             assert_eq!(
                 row.bytes,
                 bytes.iter().copied().map(Some).collect::<Vec<_>>()
             );
-            assert!(row.disassembly.is_none());
+            assert_eq!(row.disassembly.as_deref(), Some(text));
         }
         debugger
             .command(&mut machine, DebugCommand::Step(StepKind::Cycle))
@@ -624,14 +660,14 @@ mod tests {
         debugger.advance(&mut machine);
         let snapshot = debugger.snapshot(&machine);
         assert_eq!(snapshot.registers.pc, 0x801);
-        assert_eq!(snapshot.code_rows[0].address, 0x800);
+        assert_eq!(code_rows(&machine, &debugger)[0].address, 0x800);
         assert_eq!(snapshot.preview_kind, PreviewKind::Current);
         debugger
             .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
             .unwrap();
         debugger.advance(&mut machine);
         let snapshot = debugger.snapshot(&machine);
-        assert_eq!(snapshot.code_rows[0].address, 0x803);
+        assert_eq!(code_rows(&machine, &debugger)[0].address, 0x803);
         assert_eq!(snapshot.preview_kind, PreviewKind::Next);
     }
 
@@ -644,20 +680,14 @@ mod tests {
             .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
             .unwrap();
         debugger.advance(&mut machine);
-        let snapshot = debugger.snapshot(&machine);
+        let rows = code_rows(&machine, &debugger);
         assert_eq!(
-            snapshot
-                .code_rows
-                .iter()
-                .map(|row| row.address)
-                .collect::<Vec<_>>(),
-            [0xffff, 0x0002, 0x0005, 0x0008, 0x000b, 0x000e],
+            rows.iter().map(|row| row.address).collect::<Vec<_>>(),
+            [0xffff, 0x0000, 0x0002, 0x0004, 0x0005, 0x0006],
         );
-        assert_eq!(
-            snapshot.code_rows[0].bytes,
-            [Some(0xea), Some(0x11), Some(0x22)]
-        );
-        assert_eq!(snapshot.code_rows[1].bytes, [Some(0x33), Some(0), Some(0)]);
+        assert_eq!(rows[0].bytes, [Some(0xea)]);
+        assert_eq!(rows[1].bytes, [Some(0x11), Some(0x22)]);
+        assert_eq!(rows[1].disassembly.as_deref(), Some("ORA ($22),Y"));
 
         machine.input(b'A', false, false);
         machine.reset_at(Some(0xc010));
@@ -670,14 +700,11 @@ mod tests {
             machine.bus().addr(),
             machine.bus().data(),
         );
-        let snapshot = debugger.snapshot(&machine);
-        assert_eq!(snapshot.code_rows.len(), 6);
-        assert!(
-            snapshot
-                .code_rows
-                .iter()
-                .all(|row| row.bytes.iter().all(Option::is_none))
-        );
+        let rows = code_rows(&machine, &debugger);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].address, 0xc010);
+        assert_eq!(rows[0].bytes, [None]);
+        assert!(rows[0].disassembly.is_none());
         assert_eq!(machine.peek(0xc000), Some(0xc1));
         assert_eq!(
             before,
@@ -687,6 +714,134 @@ mod tests {
                 machine.bus().data()
             )
         );
+    }
+
+    #[test]
+    fn disassembly_formats_merlin_operands_and_undocumented_mnemonics() {
+        let cases: &[(&[u8], &str)] = &[
+            (&[0x0a], "ASL"),
+            (&[0xea], "NOP"),
+            (&[0x00], "BRK"),
+            (&[0xad, 0x34, 0x12], "LDA $1234"),
+            (&[0xbd, 0x34, 0x12], "LDA $1234,X"),
+            (&[0xb9, 0x34, 0x12], "LDA $1234,Y"),
+            (&[0xa9, 0x42], "LDA #$42"),
+            (&[0x6c, 0x34, 0x12], "JMP ($1234)"),
+            (&[0xa1, 0x20], "LDA ($20,X)"),
+            (&[0xb1, 0x20], "LDA ($20),Y"),
+            (&[0xd0, 0xfc], "BNE $07FE"),
+            (&[0xa5, 0x20], "LDA $20"),
+            (&[0xb5, 0x20], "LDA $20,X"),
+            (&[0xb6, 0x20], "LDX $20,Y"),
+            (&[0x20, 0x34, 0x12], "JSR $1234"),
+            (&[0x03, 0x20], "SLO ($20,X)"),
+            (&[0x02], "JAM"),
+            (&[0x1c, 0x34, 0x12], "NOP $1234,X"),
+        ];
+        for &(bytes, expected) in cases {
+            let (machine, debugger) = setup(bytes);
+            let rows = code_rows(&machine, &debugger);
+            assert_eq!(rows[0].disassembly.as_deref(), Some(expected));
+            assert_eq!(
+                rows[0].bytes,
+                bytes.iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            assert_eq!(rows[1].address, 0x800 + bytes.len() as u16);
+        }
+    }
+
+    #[test]
+    fn disassembly_operands_and_signed_branch_targets_wrap_at_16_bits() {
+        let (mut machine, mut debugger) = setup(&[0xea]);
+        machine.rom_mut().poke(0xffff, 0x20).unwrap();
+        machine.load_ram_direct(0, &[0x34, 0x12, 0xea]).unwrap();
+        debugger
+            .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(0xffff)))
+            .unwrap();
+        let rows = code_rows(&machine, &debugger);
+        assert_eq!(rows[0].bytes, [Some(0x20), Some(0x34), Some(0x12)]);
+        assert_eq!(rows[0].disassembly.as_deref(), Some("JSR $1234"));
+        assert_eq!(rows[1].address, 2);
+        assert_eq!(rows[1].disassembly.as_deref(), Some("NOP"));
+        for (address, offset, expected) in [
+            (0x0800_u16, 0x7f, "BNE $0881"),
+            (0x0800, 0x80, "BNE $0782"),
+            (0xfffe, 0x01, "BNE $0001"),
+            (0x0000, 0xfd, "BNE $FFFF"),
+        ] {
+            machine.poke(address, 0xd0).unwrap();
+            machine.poke(address.wrapping_add(1), offset).unwrap();
+            debugger
+                .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(address)))
+                .unwrap();
+            assert_eq!(
+                code_rows(&machine, &debugger)[0].disassembly.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn disassembly_preserves_missing_operands_without_guessing_bytes_or_clocking_io() {
+        for (address, byte, expected) in [
+            (0xc00e, 0xad, vec![Some(0xad), Some(0xad), None]),
+            (0xc00f, 0xad, vec![Some(0xad), None]),
+            (0xc00f, 0xa9, vec![Some(0xa9), None]),
+            (0xc00f, 0xd0, vec![Some(0xd0), None]),
+        ] {
+            let (mut machine, mut debugger) = setup(&[0xea]);
+            machine.poke(0xc000, byte).unwrap();
+            debugger
+                .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(address)))
+                .unwrap();
+            let before = (
+                machine.frame_cycle(),
+                machine.bus().addr(),
+                machine.bus().data(),
+                debugger.total_cycles,
+            );
+            let rows = code_rows(&machine, &debugger);
+            assert!(rows[0].disassembly.is_none());
+            assert_eq!(rows[0].bytes, expected);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(machine.peek(0xc000), Some(byte));
+            assert_eq!(
+                before,
+                (
+                    machine.frame_cycle(),
+                    machine.bus().addr(),
+                    machine.bus().data(),
+                    debugger.total_cycles
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn disassembly_keeps_complete_instructions_before_unreadable_memory() {
+        for (address, byte, expected) in [
+            (0xc00f, 0xea, "NOP"),
+            (0xc00e, 0xa9, "LDA #$A9"),
+            (0xc00d, 0xad, "LDA $ADAD"),
+        ] {
+            let (mut machine, mut debugger) = setup(&[0xea]);
+            machine.poke(0xc000, byte).unwrap();
+            debugger
+                .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(address)))
+                .unwrap();
+            let rows = code_rows(&machine, &debugger);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].address, address);
+            assert_eq!(rows[0].disassembly.as_deref(), Some(expected));
+            assert_eq!(
+                rows[0].bytes,
+                vec![Some(byte); usize::from(0xc010 - address)]
+            );
+            assert_eq!(rows[1].address, 0xc010);
+            assert_eq!(rows[1].bytes, [None]);
+            assert!(rows[1].disassembly.is_none());
+            assert_eq!(machine.peek(0xc000), Some(byte));
+        }
     }
 
     #[test]
@@ -838,7 +993,7 @@ mod tests {
         assert_eq!(reset.total_instructions, before.total_instructions);
         assert_eq!(reset.total_frames, before.total_frames);
         assert_eq!(reset.preview_kind, PreviewKind::Reset);
-        assert!(reset.code_rows.is_empty());
+        assert!(code_rows(&machine, &debugger).is_empty());
         debugger
             .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
             .unwrap();
@@ -922,6 +1077,7 @@ mod tests {
         let ram = machine.ram()[..].to_vec();
         let rom = machine.rom()[..].to_vec();
         let frame_cycle = machine.frame_cycle();
+        let before_rows = code_rows(&machine, &debugger);
         for mode in [
             ExecutionState::Running,
             ExecutionState::Stepping(StepKind::Instruction),
@@ -939,7 +1095,7 @@ mod tests {
                 assert_eq!(after.half_cycle, before.half_cycle);
                 assert_eq!(after.total_cycles, before.total_cycles);
                 assert_eq!(machine.frame_cycle(), frame_cycle);
-                assert_eq!(after.code_rows, before.code_rows);
+                assert_eq!(code_rows(&machine, &debugger), before_rows);
                 assert_eq!(machine.ram()[..], ram);
                 assert_eq!(machine.rom()[..], rom);
             }
@@ -958,7 +1114,7 @@ mod tests {
         let after = debugger.snapshot(&machine);
         assert_eq!(after.registers.pc, 0x900);
         assert_eq!(after.instruction_address, Some(0x900));
-        assert_eq!(after.code_rows[0].address, 0x900);
+        assert_eq!(code_rows(&machine, &debugger)[0].address, 0x900);
         assert_eq!(after.bus, before.bus);
         assert_eq!(after.total_cycles, before.total_cycles);
         assert_eq!(machine.frame_cycle(), frame_cycle);
@@ -1463,9 +1619,10 @@ mod tests {
             .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
             .unwrap();
         debugger.advance(&mut machine);
-        let snapshot = debugger.snapshot(&machine);
-        assert_eq!(snapshot.code_rows[0].address, 0xd000);
-        assert_eq!(snapshot.code_rows[0].bytes, [Some(0x55), Some(0), Some(0)]);
+        let rows = code_rows(&machine, &debugger);
+        assert_eq!(rows[0].address, 0xd000);
+        assert_eq!(rows[0].bytes, [Some(0x55), Some(0)]);
+        assert_eq!(rows[0].disassembly.as_deref(), Some("EOR $00,X"));
         machine.input(b'A', false, false);
         let before = debugger.snapshot(&machine).total_cycles;
         assert_eq!(

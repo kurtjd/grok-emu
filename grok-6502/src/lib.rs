@@ -1,6 +1,7 @@
 //! MOS 6502 emulator.
 
 pub mod bus;
+pub mod disassembler;
 mod dispatch;
 mod instructions;
 pub mod opcodes;

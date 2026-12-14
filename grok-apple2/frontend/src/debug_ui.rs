@@ -3,8 +3,9 @@
 
 use crate::cli::parse_address;
 use crate::debugger::{
-    BusSignal, ByteRegister, CpuState, DebugCommand, DebugController, DebugEdit, DebugSnapshot,
-    ExecutionState, MemorySpace, PreviewKind, RegisterSnapshot, StatusFlag, StepKind, StopReason,
+    BusSignal, ByteRegister, CodeRow, CpuState, DebugCommand, DebugController, DebugEdit,
+    DebugSnapshot, ExecutionState, MemorySpace, PreviewKind, RegisterSnapshot, StatusFlag,
+    StepKind, StopReason, byte_text,
 };
 use eframe::egui::{self, Color32, RichText};
 use grok_apple2_core::Apple2;
@@ -16,10 +17,14 @@ const HEADING: Color32 = Color32::from_rgb(220, 227, 236);
 const TEXT: Color32 = Color32::from_rgb(192, 201, 213);
 const MUTED: Color32 = Color32::from_rgb(140, 152, 168);
 const ACCENT: Color32 = Color32::from_rgb(104, 165, 230);
+const BREAKPOINT_RED: Color32 = Color32::from_rgb(220, 88, 96);
 pub(crate) const CHANGED: Color32 = Color32::from_rgb(158, 213, 255);
 const FIELD: Color32 = Color32::from_rgb(6, 8, 11);
 const SELECTED: Color32 = Color32::from_rgb(26, 46, 70);
 const INPUT_FORMAT_HINT: &str = "Value: $HEX, 0xHEX, or decimal";
+const DEFAULT_CODE_ROWS: usize = 12;
+const MIN_CODE_ROWS: usize = 4;
+const MAX_CODE_ROWS: usize = 32;
 
 fn style(ui: &mut egui::Ui) {
     let visuals = &mut ui.style_mut().visuals;
@@ -65,6 +70,44 @@ fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) 
             content(ui);
         });
     ui.add_space(4.0);
+}
+
+fn breakpoint_gutter(
+    ui: &mut egui::Ui,
+    address: u16,
+    enabled: Option<bool>,
+    height: f32,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(14.0, height));
+    let response = ui
+        .interact(
+            rect,
+            egui::Id::new(("code_breakpoint", address)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    match enabled {
+        Some(true) => {
+            ui.painter()
+                .circle_filled(rect.center(), 4.0, BREAKPOINT_RED);
+        }
+        Some(false) => {
+            ui.painter().circle_stroke(
+                rect.center(),
+                4.0,
+                egui::Stroke::new(1.0, BREAKPOINT_RED.gamma_multiply(0.65)),
+            );
+        }
+        None if response.hovered() => {
+            ui.painter().circle_stroke(
+                rect.center(),
+                4.0,
+                egui::Stroke::new(1.0, BREAKPOINT_RED.gamma_multiply(0.45)),
+            );
+        }
+        None => {}
+    }
+    response
 }
 
 fn labeled_value(
@@ -130,10 +173,6 @@ fn numeric_tooltip(value: u16, bits: usize) -> String {
         _ => "·".to_owned(),
     };
     format!("DEC {value}\nBIN {binary}\nASCII {ascii}")
-}
-
-fn byte_text(byte: Option<u8>) -> String {
-    byte.map_or_else(|| "??".to_owned(), |byte| format!("{byte:02X}"))
 }
 
 fn step_name(kind: StepKind) -> &'static str {
@@ -412,6 +451,34 @@ fn edit_value(
     None
 }
 
+#[derive(Default)]
+struct CodeView {
+    start: Option<u16>,
+    visible_rows: usize,
+}
+
+impl CodeView {
+    fn rows(&mut self, machine: &Apple2<'_>, current: u16, count: usize) -> Vec<CodeRow> {
+        assert!(count > 0, "Code view must show at least one row");
+        let start = self.start.unwrap_or(current);
+        // Decode fresh, with one lookahead row for stepping just beyond the viewport.
+        let mut rows = DebugController::code_rows(machine, start, count.max(self.visible_rows) + 1);
+        let next_start = match rows.iter().position(|row| row.address == current) {
+            Some(index) if index < count => start,
+            Some(index) => rows[index.saturating_sub(3.min(count - 1))].address,
+            None => current,
+        };
+        self.start = Some(next_start);
+        self.visible_rows = count;
+        if next_start == start {
+            rows.truncate(count);
+            rows
+        } else {
+            DebugController::code_rows(machine, next_start, count)
+        }
+    }
+}
+
 pub struct DebugUi {
     pub open: bool,
     pub command_error: Option<String>,
@@ -426,6 +493,7 @@ pub struct DebugUi {
     changed: [bool; 6],
     changed_flags: u8,
     editor: Option<ValueEditor>,
+    code_view: CodeView,
 }
 
 impl Default for DebugUi {
@@ -447,6 +515,7 @@ impl Default for DebugUi {
             changed: [false; 6],
             changed_flags: 0,
             editor: None,
+            code_view: CodeView::default(),
         }
     }
 }
@@ -619,7 +688,7 @@ impl DebugUi {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.registers(ui, snapshot, &mut commands);
-                        self.code(ui, snapshot);
+                        self.code(ui, snapshot, machine, &mut commands);
                         self.bus(ui, snapshot, &mut commands);
                         self.memory(ui, machine, paused, &mut commands);
                         section(ui, "PC BREAKPOINTS", |ui| {
@@ -799,7 +868,13 @@ impl DebugUi {
         });
     }
 
-    fn code(&self, ui: &mut egui::Ui, snapshot: &DebugSnapshot) {
+    fn code(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &DebugSnapshot,
+        machine: &Apple2<'_>,
+        commands: &mut Vec<DebugCommand>,
+    ) {
         section(ui, "CODE", |ui| {
             let kind = match snapshot.preview_kind {
                 PreviewKind::Next => "Next",
@@ -809,57 +884,135 @@ impl DebugUi {
                 PreviewKind::Halted => "Halted",
             };
             if let Some(address) = snapshot.instruction_address {
-                let highlighted_row = snapshot
-                    .code_rows
-                    .iter()
-                    .position(|row| row.address == address);
-                egui::Grid::new("debug_code")
-                    .num_columns(3)
-                    .min_col_width(0.0)
-                    .spacing(egui::vec2(10.0, 3.0))
-                    .with_row_color(move |row, _| {
-                        (Some(row) == highlighted_row).then_some(SELECTED)
-                    })
+                let byte_size = ui
+                    .painter()
+                    .layout_no_wrap("00".to_owned(), egui::FontId::monospace(15.0), TEXT)
+                    .size();
+                let row_height = byte_size.y.max(ui.spacing().interact_size.y);
+                let spacing = 3.0;
+                let row_pitch = row_height + spacing;
+                let width = ui.available_width();
+                egui::Resize::default()
+                    .id(egui::Id::new("debug_code_resize"))
+                    .resizable([false, true])
+                    .default_size([width, DEFAULT_CODE_ROWS as f32 * row_pitch - spacing])
+                    .min_size([width, MIN_CODE_ROWS as f32 * row_pitch - spacing])
+                    .max_size([width, MAX_CODE_ROWS as f32 * row_pitch - spacing])
+                    .with_stroke(false)
                     .show(ui, |ui| {
-                        for row in &snapshot.code_rows {
-                            let highlighted = row.address == address;
-                            ui.label(
-                                RichText::new(format!("{:04X}:", row.address))
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(if highlighted { ACCENT } else { MUTED }),
-                            )
-                            .on_hover_text(if highlighted {
-                                format!("{kind} instruction")
-                            } else {
-                                "Memory-mapped bytes".to_owned()
-                            });
-                            ui.horizontal(|ui| {
-                                for (offset, &byte) in row.bytes.iter().enumerate() {
-                                    let byte_address = row.address.wrapping_add(offset as u16);
-                                    ui.label(
-                                        RichText::new(byte_text(byte))
+                        ui.set_min_width(width);
+                        let count = (((ui.available_height() + spacing) / row_pitch).floor()
+                            as usize)
+                            .clamp(MIN_CODE_ROWS, MAX_CODE_ROWS);
+                        let rows = self.code_view.rows(machine, address, count);
+                        let highlighted_row = rows.iter().position(|row| row.address == address);
+                        egui::Grid::new("debug_code")
+                            .num_columns(4)
+                            .min_col_width(0.0)
+                            .spacing(egui::vec2(10.0, spacing))
+                            .with_row_color(move |row, _| {
+                                (Some(row) == highlighted_row).then_some(SELECTED)
+                            })
+                            .show(ui, |ui| {
+                                for row in &rows {
+                                    let highlighted = row.address == address;
+                                    let enabled = snapshot
+                                        .breakpoints
+                                        .iter()
+                                        .find(|(address, _)| *address == row.address)
+                                        .map(|(_, enabled)| *enabled);
+                                    let action = match enabled {
+                                        None => "add",
+                                        Some(false) => "enable",
+                                        Some(true) => "remove",
+                                    };
+                                    let gutter =
+                                        breakpoint_gutter(ui, row.address, enabled, row_height)
+                                            .on_hover_text(format!(
+                                                "{} at {:04X}. Click to {action}.",
+                                                match enabled {
+                                                    None => "No breakpoint",
+                                                    Some(false) => "Disabled breakpoint",
+                                                    Some(true) => "Enabled breakpoint",
+                                                },
+                                                row.address,
+                                            ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{:04X}:", row.address))
+                                                .monospace()
+                                                .size(15.0)
+                                                .color(if highlighted { ACCENT } else { MUTED }),
+                                        )
+                                        .selectable(true),
+                                    )
+                                    .on_hover_text(
+                                        if highlighted {
+                                            format!("{kind} instruction")
+                                        } else {
+                                            "Memory-mapped bytes".to_owned()
+                                        },
+                                    );
+                                    ui.horizontal(|ui| {
+                                        for offset in 0..3 {
+                                            let Some(&byte) = row.bytes.get(offset) else {
+                                                ui.allocate_space(byte_size);
+                                                continue;
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(byte_text(byte))
+                                                        .monospace()
+                                                        .size(15.0)
+                                                        .color(if byte.is_some() {
+                                                            TEXT
+                                                        } else {
+                                                            MUTED
+                                                        }),
+                                                )
+                                                .selectable(true),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Memory-mapped {:04X}",
+                                                row.address.wrapping_add(offset as u16)
+                                            ));
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                row.disassembly.as_deref().unwrap_or("??"),
+                                            )
                                             .monospace()
                                             .size(15.0)
-                                            .color(if byte.is_some() { TEXT } else { MUTED }),
-                                    )
-                                    .on_hover_text(format!("Memory-mapped {byte_address:04X}"));
+                                            .color(
+                                                if row.disassembly.is_some() {
+                                                    TEXT
+                                                } else {
+                                                    MUTED
+                                                },
+                                            ),
+                                        )
+                                        .selectable(true),
+                                    );
+                                    if gutter.clicked() {
+                                        commands.push(match enabled {
+                                            None => DebugCommand::AddBreakpoint(row.address),
+                                            Some(false) => DebugCommand::EnableBreakpoint {
+                                                address: row.address,
+                                                enabled: true,
+                                            },
+                                            Some(true) => {
+                                                DebugCommand::RemoveBreakpoint(row.address)
+                                            }
+                                        });
+                                    }
+                                    ui.end_row();
                                 }
                             });
-                            ui.label(
-                                RichText::new(row.disassembly.as_deref().unwrap_or("--"))
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(if row.disassembly.is_some() {
-                                        TEXT
-                                    } else {
-                                        MUTED
-                                    }),
-                            );
-                            ui.end_row();
-                        }
                     });
             } else {
+                self.code_view = CodeView::default();
                 ui.label(RichText::new(format!("{kind}: no instruction fetched.")).color(MUTED));
             }
         });
@@ -1798,6 +1951,16 @@ mod tests {
         draw(ctx, view, debugger, machine, Vec::new());
         let (_, output) = draw(ctx, view, debugger, machine, Vec::new());
         let position = text_position(&output, label);
+        click_at(ctx, view, debugger, machine, position)
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        view: &mut DebugUi,
+        debugger: &DebugController,
+        machine: &Apple2<'_>,
+        position: egui::Pos2,
+    ) -> Vec<DebugCommand> {
         draw(
             ctx,
             view,
@@ -4146,7 +4309,295 @@ mod tests {
     }
 
     #[test]
-    fn code_view_shows_six_forward_rows_and_highlights_only_the_anchor() {
+    fn code_breakpoint_gutter_reflects_state_and_dispatches_toggle_commands() {
+        for (enabled, expected) in [
+            (None, DebugCommand::AddBreakpoint(0)),
+            (Some(true), DebugCommand::RemoveBreakpoint(0)),
+            (
+                Some(false),
+                DebugCommand::EnableBreakpoint {
+                    address: 0,
+                    enabled: true,
+                },
+            ),
+        ] {
+            let mut machine = machine();
+            machine.load_ram_direct(0, &[0xea; 32]).unwrap();
+            let mut debugger = DebugController::default();
+            if let Some(enabled) = enabled {
+                debugger
+                    .command(&mut machine, DebugCommand::AddBreakpoint(0))
+                    .unwrap();
+                debugger
+                    .command(
+                        &mut machine,
+                        DebugCommand::EnableBreakpoint {
+                            address: 0,
+                            enabled,
+                        },
+                    )
+                    .unwrap();
+            }
+            let ctx = egui::Context::default();
+            let mut view = DebugUi {
+                open: true,
+                ..Default::default()
+            };
+            draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            let gutter = ctx
+                .read_response(egui::Id::new(("code_breakpoint", 0_u16)))
+                .expect("Code breakpoint gutter must be interactive");
+            let marker = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if gutter.rect.contains(circle.center) => Some(circle),
+                _ => None,
+            });
+            match enabled {
+                Some(true) => assert_eq!(marker.unwrap().fill, BREAKPOINT_RED),
+                Some(false) => {
+                    let marker = marker.unwrap();
+                    assert_eq!(marker.fill, Color32::TRANSPARENT);
+                    assert_eq!(marker.stroke.color, BREAKPOINT_RED.gamma_multiply(0.65));
+                }
+                None => assert!(marker.is_none()),
+            }
+            let before = debugger.snapshot(&machine);
+            let commands = click_at(&ctx, &mut view, &debugger, &machine, gutter.rect.center());
+            assert_eq!(commands, vec![expected]);
+            assert_eq!(view.code_view.start, Some(0));
+            debugger.command(&mut machine, commands[0]).unwrap();
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+            assert_eq!(machine.frame_cycle(), 0);
+            if enabled == Some(true) {
+                assert!(after.breakpoints.is_empty());
+            } else {
+                assert_eq!(after.breakpoints, [(0, true)]);
+                let result = debugger.advance(&mut machine);
+                assert_eq!(result.cycles, 0);
+                assert_eq!(result.stopped, Some(StopReason::Breakpoint(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn code_text_can_be_selected_and_copied_without_toggling_breakpoints() {
+        for (label, expected_text, address, enabled) in [
+            ("0003:", "0003", 3, None),
+            ("NOP", "NOP", 0, Some(false)),
+            ("EA", "EA", 0, Some(true)),
+        ] {
+            let mut machine = machine();
+            machine.load_ram_direct(0, &[0xea; 32]).unwrap();
+            let mut debugger = DebugController::default();
+            if let Some(enabled) = enabled {
+                debugger
+                    .command(&mut machine, DebugCommand::AddBreakpoint(address))
+                    .unwrap();
+                debugger
+                    .command(
+                        &mut machine,
+                        DebugCommand::EnableBreakpoint { address, enabled },
+                    )
+                    .unwrap();
+            }
+            let ctx = egui::Context::default();
+            let mut view = DebugUi {
+                open: true,
+                ..Default::default()
+            };
+            let before = debugger.snapshot(&machine);
+            assert!(click(&ctx, &mut view, &debugger, &machine, label).is_empty());
+            assert!(click(&ctx, &mut view, &debugger, &machine, label).is_empty());
+            let (commands, output) = draw(
+                &ctx,
+                &mut view,
+                &debugger,
+                &machine,
+                vec![egui::Event::Copy],
+            );
+            assert!(commands.is_empty());
+            assert!(output.platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(text) if text.contains(expected_text))
+            }), "Selected code text must be copied to the clipboard: {label}");
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+            assert_eq!(after.breakpoints, before.breakpoints);
+            assert_eq!(view.code_view.start, Some(0));
+            assert_eq!(machine.frame_cycle(), 0);
+        }
+    }
+
+    #[test]
+    fn code_view_keeps_visible_rows_and_slides_with_known_context() {
+        let mut machine = machine();
+        machine.load_ram_direct(0x800, &[0xea; 32]).unwrap();
+        let mut view = CodeView::default();
+        let initial = view.rows(&machine, 0x800, 6);
+        for current in [0x801, 0x804, 0x802] {
+            assert_eq!(view.rows(&machine, current, 6), initial);
+            assert_eq!(view.start, Some(0x800));
+        }
+        let rows = view.rows(&machine, 0x806, 6);
+        assert_eq!(rows[0].address, 0x803);
+        assert_eq!(rows[3].address, 0x806);
+        assert_eq!(view.rows(&machine, 0x804, 6)[0].address, 0x803);
+        assert_eq!(view.rows(&machine, 0x2000, 6)[0].address, 0x2000);
+        let mut wrapped = CodeView::default();
+        let rows = wrapped.rows(&machine, 0xfffc, 8);
+        assert_eq!(wrapped.rows(&machine, 1, 8), rows);
+        assert_eq!(wrapped.start, Some(0xfffc));
+    }
+
+    #[test]
+    fn code_view_refreshes_bytes_and_reanchors_when_execution_enters_an_operand() {
+        let mut machine = machine();
+        machine.load_ram_direct(0x800, &[0xea; 32]).unwrap();
+        machine.input(b'A', false, false);
+        let mut view = CodeView::default();
+        assert_eq!(
+            view.rows(&machine, 0x800, 6)[0].disassembly.as_deref(),
+            Some("NOP")
+        );
+        machine.load_ram_direct(0x800, &[0xa9, 0x42]).unwrap();
+        assert_eq!(
+            view.rows(&machine, 0x800, 6)[0].disassembly.as_deref(),
+            Some("LDA #$42")
+        );
+        machine.ram_mut().poke(0x801, 0x33).unwrap();
+        assert_eq!(
+            view.rows(&machine, 0x800, 6)[0].disassembly.as_deref(),
+            Some("LDA #$33")
+        );
+        machine.load_ram_direct(0x800, &[0xad, 0xea, 0xea]).unwrap();
+        let rows = view.rows(&machine, 0x801, 6);
+        assert_eq!(rows[0].address, 0x801);
+        assert_eq!(rows[0].disassembly.as_deref(), Some("NOP"));
+        let rows = view.rows(&machine, 0xc010, 6);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].address, 0xc010);
+        assert!(rows[0].disassembly.is_none());
+        assert_eq!(machine.peek(0xc000), Some(0xc1));
+        assert_eq!(machine.frame_cycle(), 0);
+    }
+
+    #[test]
+    fn code_view_keeps_the_active_instruction_visible_when_row_count_changes() {
+        let mut machine = machine();
+        machine.load_ram_direct(0x800, &[0xea; 64]).unwrap();
+        let mut view = CodeView::default();
+        view.rows(&machine, 0x800, 12);
+        assert_eq!(view.rows(&machine, 0x80a, 12)[0].address, 0x800);
+        let rows = view.rows(&machine, 0x80a, 4);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].address, 0x807);
+        assert_eq!(rows[3].address, 0x80a);
+        let rows = view.rows(&machine, 0x80a, 20);
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[0].address, 0x807);
+        assert_eq!(rows[3].address, 0x80a);
+    }
+
+    #[test]
+    fn code_highlight_tracks_instructions_without_jumping_and_area_resizes() {
+        let mut machine = machine();
+        machine.load_ram_direct(0x800, &[0xea; 64]).unwrap();
+        machine.reset_at(Some(0x800));
+        step_instruction(&mut machine);
+        let mut debugger = DebugController::default();
+        debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+        let ctx = egui::Context::default();
+        let mut view = DebugUi {
+            open: true,
+            ..Default::default()
+        };
+        draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        let (_, initial) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        assert_eq!(view.code_view.visible_rows, 12);
+        let first = text_bounds(&initial, "0800:");
+        debugger
+            .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(0x804)))
+            .unwrap();
+        machine.step_cycle();
+        assert_eq!(machine.cpu().registers().pc(), 0x805);
+        let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        assert_eq!(view.code_view.start, Some(0x800));
+        assert!((text_bounds(&output, "0800:").top() - first.top()).abs() < 1.0);
+        let active = text_bounds(&output, "0804:");
+        let next = text_bounds(&output, "0805:");
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == SELECTED && rect.rect.contains_rect(active) && !rect.rect.contains_rect(next))
+        }));
+        step_instruction(&mut machine);
+        debugger
+            .command(&mut machine, DebugCommand::Edit(DebugEdit::Pc(0x80a)))
+            .unwrap();
+        draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        let pitch = text_bounds(&output, "0801:").top() - text_bounds(&output, "0800:").top();
+        let cycles = machine.frame_cycle();
+        let drag = |view: &mut DebugUi, delta: f32| {
+            let handle = ctx
+                .read_response(egui::Id::new("debug_code_resize").with("__resize_corner"))
+                .expect("Code resize handle must exist");
+            let start = handle.rect.center();
+            let end = start + egui::vec2(0.0, delta);
+            draw(
+                &ctx,
+                view,
+                &debugger,
+                &machine,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            draw(
+                &ctx,
+                view,
+                &debugger,
+                &machine,
+                vec![egui::Event::PointerMoved(end)],
+            );
+            draw(
+                &ctx,
+                view,
+                &debugger,
+                &machine,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            draw(&ctx, view, &debugger, &machine, Vec::new());
+            draw(&ctx, view, &debugger, &machine, Vec::new()).1
+        };
+        drag(&mut view, pitch * 6.0);
+        let expanded = view.code_view.visible_rows;
+        assert!(expanded > 12);
+        let output = drag(&mut view, -pitch * 10.0);
+        assert!(view.code_view.visible_rows < expanded);
+        assert!(view.code_view.visible_rows >= MIN_CODE_ROWS);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "080A:"
+                    && shape.clip_rect.contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())))
+        }), "Resizing must keep the active instruction fully visible");
+        assert_eq!(machine.frame_cycle(), cycles);
+    }
+
+    #[test]
+    fn code_view_shows_more_forward_rows_and_highlights_only_the_active_instruction() {
         let mut machine = machine();
         let program = [
             0xad, 0x34, 0x12, 0xa9, 0x42, 0xea, 0x4c, 0x00, 0x08, 0x20, 0x10, 0x30, 0xa2, 0x11,
@@ -4158,25 +4609,29 @@ mod tests {
             machine.step_cycle();
         }
         let snapshot = DebugController::default().snapshot(&machine);
-        let view = DebugUi::default();
+        let mut view = DebugUi::default();
         let ctx = egui::Context::default();
-        let render = || {
+        let render = |ctx: &egui::Context,
+                      view: &mut DebugUi,
+                      snapshot: &DebugSnapshot,
+                      machine: &Apple2<'_>| {
             ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(286.0, 260.0),
+                        egui::vec2(286.0, 600.0),
                     )),
                     ..Default::default()
                 },
                 |ui| {
                     style(ui);
-                    view.code(ui, &snapshot);
+                    view.code(ui, snapshot, machine, &mut Vec::new());
                 },
             )
         };
-        render();
-        let output = render();
+        render(&ctx, &mut view, &snapshot, &machine);
+        let output = render(&ctx, &mut view, &snapshot, &machine);
+        assert_eq!(view.code_view.visible_rows, 12);
         let bytes: Vec<_> = output
             .shapes
             .iter()
@@ -4205,25 +4660,48 @@ mod tests {
             bytes,
             [
                 "AD", "34", "12", "A9", "42", "EA", "4C", "00", "08", "20", "10", "30", "A2", "11",
-                "60", "D0", "FC", "00",
+                "60", "D0", "FC", "00", "00", "00", "00",
             ]
         );
         assert!(contains_text(&output, "CODE"));
         let mut previous_bottom = 0.0;
-        for address in ["0800:", "0803:", "0806:", "0809:", "080C:", "080F:"] {
+        for address in [
+            "0800:", "0803:", "0805:", "0806:", "0809:", "080C:", "080E:", "080F:", "0811:",
+            "0812:", "0813:", "0814:",
+        ] {
             let bounds = text_bounds(&output, address);
             assert!(bounds.top() >= previous_bottom);
             previous_bottom = bounds.bottom();
         }
-        assert_eq!(
-            output
-                .shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "--")
-                })
-                .count(),
-            6
+        let mnemonic_left = text_bounds(&output, "LDA $1234").left();
+        for text in [
+            "LDA $1234",
+            "LDA #$42",
+            "NOP",
+            "JMP $0800",
+            "JSR $3010",
+            "LDX #$11",
+            "RTS",
+            "BNE $080D",
+            "BRK",
+        ] {
+            let bounds = text_bounds(&output, text);
+            assert!((bounds.left() - mnemonic_left).abs() < 2.0);
+            assert!(bounds.height() <= 20.0);
+            assert!(
+                bounds.right() <= 286.0,
+                "Disassembly overflows its panel: {text}, {bounds:?}"
+            );
+        }
+        assert!(!contains_text(&output, "--"));
+        machine.load_ram_direct(0x800, &[0xea; 32]).unwrap();
+        let nop_snapshot = DebugController::default().snapshot(&machine);
+        let nop_ctx = egui::Context::default();
+        render(&nop_ctx, &mut view, &nop_snapshot, &machine);
+        let nop_output = render(&nop_ctx, &mut view, &nop_snapshot, &machine);
+        assert!(
+            (text_bounds(&nop_output, "NOP").left() - mnemonic_left).abs() < 2.0,
+            "The mnemonic column must stay fixed even when every instruction is one byte"
         );
         let highlights: Vec<_> = output
             .shapes
@@ -4235,10 +4713,9 @@ mod tests {
             .collect();
         assert_eq!(highlights.len(), 1);
         assert!(highlights[0].contains(text_position(&output, "0800:")));
-        assert!(highlights[0].contains(text_position(&output, "--")));
+        assert!(highlights[0].contains(text_position(&output, "LDA $1234")));
         assert!(!highlights[0].contains(text_position(&output, "0803:")));
         assert!(!contains_text(&output, "Copy"));
-        assert!(!contains_text(&output, "$"));
     }
 
     #[test]
