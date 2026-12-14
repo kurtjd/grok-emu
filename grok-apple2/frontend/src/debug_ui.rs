@@ -613,7 +613,8 @@ impl DebugUi {
                             egui::vec2(width, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                egui::Grid::new("debug_execution_totals")
+                                // Old cached columns must not overflow the narrower header after a reset.
+                                egui::Grid::new(("debug_execution_totals", width.to_bits()))
                                     .num_columns(2)
                                     .min_col_width(0.0)
                                     .spacing(egui::vec2(6.0, 3.0))
@@ -4306,6 +4307,136 @@ mod tests {
             assert!((label.center().y - value.center().y).abs() < 1.0);
         }
         assert!(!contains_text(&output, "TIMING"));
+    }
+
+    #[test]
+    fn debugger_panel_width_stays_fixed_across_power_cycles() {
+        for height in [900.0, 1080.0] {
+            for paused in [false, true] {
+                let ctx = egui::Context::default();
+                let mut view = DebugUi {
+                    open: true,
+                    ..Default::default()
+                };
+                let mut emulator = machine();
+                emulator
+                    .load_ram_direct(0x800, &[0x4c, 0x00, 0x08])
+                    .unwrap();
+                emulator.reset_at(Some(0x800));
+                let mut debugger = DebugController::default();
+                debugger.advance(&mut emulator);
+                if paused {
+                    debugger
+                        .command(&mut emulator, DebugCommand::Pause)
+                        .unwrap();
+                }
+                let panel_rect = || {
+                    egui::containers::panel::PanelState::load(&ctx, egui::Id::new("debugger"))
+                        .expect("Debugger panel must be open")
+                        .outer_rect
+                };
+                let render = |view: &mut DebugUi,
+                              debugger: &DebugController,
+                              emulator: &Apple2<'_>,
+                              events: Vec<egui::Event>| {
+                    let snapshot = debugger.snapshot(emulator);
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(1200.0, height),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            assert!(view.panel(ui, &snapshot, emulator).is_empty());
+                            egui::CentralPanel::default().show(ui, |_| {});
+                            assert!(
+                                view.inspectors(&ctx, emulator, debugger.is_paused())
+                                    .is_empty()
+                            );
+                        },
+                    );
+                    panel_rect().width()
+                };
+                for _ in 0..3 {
+                    render(&mut view, &debugger, &emulator, Vec::new());
+                }
+                let mut width = render(&mut view, &debugger, &emulator, Vec::new());
+                for cycle in 0..6 {
+                    if cycle == 3 {
+                        let start = panel_rect().left_center();
+                        let end = start - egui::vec2(60.0, 0.0);
+                        render(
+                            &mut view,
+                            &debugger,
+                            &emulator,
+                            vec![
+                                egui::Event::PointerMoved(start),
+                                egui::Event::PointerButton {
+                                    pos: start,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ],
+                        );
+                        render(
+                            &mut view,
+                            &debugger,
+                            &emulator,
+                            vec![egui::Event::PointerMoved(end)],
+                        );
+                        render(
+                            &mut view,
+                            &debugger,
+                            &emulator,
+                            vec![egui::Event::PointerButton {
+                                pos: end,
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            }],
+                        );
+                        for _ in 0..3 {
+                            render(&mut view, &debugger, &emulator, Vec::new());
+                        }
+                        let resized = panel_rect().width();
+                        assert!(
+                            (resized - width - 60.0).abs() <= 1.0,
+                            "Manual panel resizing must still work: {width} -> {resized}"
+                        );
+                        width = resized;
+                    }
+                    emulator = machine();
+                    emulator.reset();
+                    debugger.power_cycled();
+                    for _ in 0..3 {
+                        render(&mut view, &debugger, &emulator, Vec::new());
+                    }
+                    let reset_width = render(&mut view, &debugger, &emulator, Vec::new());
+                    assert!(
+                        (reset_width - width).abs() <= 1.0,
+                        "Reset changed panel width: {width} -> {reset_width}, cycle {cycle}, height {height}, paused={paused}"
+                    );
+                    if paused {
+                        debugger
+                            .command(&mut emulator, DebugCommand::Step(StepKind::Instruction))
+                            .unwrap();
+                    }
+                    debugger.advance(&mut emulator);
+                    for _ in 0..3 {
+                        render(&mut view, &debugger, &emulator, Vec::new());
+                    }
+                    let ready_width = render(&mut view, &debugger, &emulator, Vec::new());
+                    assert!(
+                        (ready_width - width).abs() <= 1.0,
+                        "Restoring code changed panel width: {width} -> {ready_width}, cycle {cycle}, height {height}, paused={paused}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
