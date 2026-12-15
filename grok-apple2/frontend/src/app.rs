@@ -625,7 +625,8 @@ impl eframe::App for App {
         self.display.set_aspect(self.aspect);
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.display.draw(ui);
+            let image_rect = self.display.draw(ui);
+            self.debug_ui.display_overlay(ui, &self.apple2, image_rect);
         });
 
         let commands = self

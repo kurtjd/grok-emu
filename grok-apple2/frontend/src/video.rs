@@ -69,7 +69,8 @@ impl Display {
 
     /// Draw the display, letterboxed within the available area at the selected
     /// aspect ratio (native square pixels, or a real 4:3 monitor shape).
-    pub fn draw(&self, ui: &mut egui::Ui) {
+    /// Returns the image rectangle, excluding letterboxing, for frontend overlays.
+    pub fn draw(&self, ui: &mut egui::Ui) -> egui::Rect {
         let avail = ui.available_size();
         let target = match self.aspect {
             ScreenAspect::Square => DISP_W as f32 / DISP_H as f32,
@@ -86,9 +87,9 @@ impl Display {
             self.tex.id(),
             egui::vec2(w, h),
         ));
-        ui.centered_and_justified(|ui| {
-            ui.add(img);
-        });
+        let response = ui.centered_and_justified(|ui| ui.add(img)).inner;
+        // A justified widget response can include space outside the painted image.
+        egui::Rect::from_center_size(response.rect.center(), egui::vec2(w, h))
     }
 
     /// Save the current frame to `path` as a PNG, upscaled by an integer factor
