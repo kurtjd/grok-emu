@@ -8,6 +8,27 @@ use std::time::Duration;
 
 pub struct StdSerialPort(Box<dyn SerialPort>);
 impl StdSerialPort {
+    /// Remote control never invokes privileged setup or falls back to another port.
+    #[cfg(unix)]
+    pub fn try_pty() -> Result<Self, String> {
+        let (mut master, slave) = TTYPort::pair().map_err(|error| error.to_string())?;
+        master
+            .set_timeout(Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        if let Some(name) = slave.name() {
+            eprintln!("Super Serial Card available at {name}");
+        }
+        Ok(Self(Box::new(master)))
+    }
+
+    pub fn try_open(path: &str) -> Result<Self, String> {
+        serialport::new(path, 9600)
+            .timeout(Duration::ZERO)
+            .open()
+            .map(Self)
+            .map_err(|error| format!("Unable to open serial port {path}: {error}"))
+    }
+
     /// Create a virtual serial port backed by a fresh PTY pair, sudo-linking it
     /// to a stable `/dev/ttyUSB9` path so tools like ADTPro can find it.
     #[cfg(unix)]

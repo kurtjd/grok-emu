@@ -2064,7 +2064,7 @@ impl MemoryInspector {
                     machine,
                     self.region.space(),
                     address,
-                    columns as u16,
+                    columns as u32,
                 );
                 let selected = self.selected >= address
                     && u32::from(self.selected) < u32::from(address) + columns as u32;

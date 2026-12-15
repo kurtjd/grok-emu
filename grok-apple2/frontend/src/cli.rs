@@ -1,6 +1,7 @@
 use crate::gui::{CardKind, NUM_SLOTS, SerialConfig, SerialPortSource};
 use clap::{ArgGroup, CommandFactory, Parser, error::ErrorKind};
 use grok_apple2_core::Apple2;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -36,9 +37,36 @@ pub struct Cli {
         help = "Serial source for SSC cards: an existing port (e.g. COM3 on Windows), or 'pty' (Unix only); required with --slot NUMBER=ssc"
     )]
     serial_port: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:6503", value_name = "ADDRESS",
+        help = "Start the debug TCP socket (loopback only; default 127.0.0.1:6503)")]
+    debug_socket: Option<SocketAddr>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:6502", value_name = "ADDRESS",
+        help = "Start the MCP HTTP endpoint at /mcp (loopback only; default 127.0.0.1:6502)")]
+    debug_mcp: Option<SocketAddr>,
 }
 
 impl Cli {
+    pub fn debug_server(&self) -> Result<Option<grok_dbg::ServerConfig>, clap::Error> {
+        if self.debug_socket.is_none() && self.debug_mcp.is_none() {
+            return Ok(None);
+        }
+        if self
+            .debug_socket
+            .iter()
+            .chain(self.debug_mcp.iter())
+            .any(|address| !address.ip().is_loopback())
+        {
+            return Err(Self::command().error(
+                ErrorKind::InvalidValue,
+                "Debug endpoints must bind to loopback addresses",
+            ));
+        }
+        Ok(Some(grok_dbg::ServerConfig {
+            socket: self.debug_socket,
+            mcp: self.debug_mcp,
+        }))
+    }
+
     pub fn peripherals(
         &self,
     ) -> Result<([Option<CardKind>; NUM_SLOTS], SerialConfig), clap::Error> {
@@ -207,6 +235,18 @@ pub(crate) fn parse_address(text: &str) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_endpoints_are_opt_in_without_credentials_and_loopback_only() {
+        let cli = Cli::try_parse_from(["grok-apple2"]).unwrap();
+        assert!(cli.debug_server().unwrap().is_none());
+        let cli = Cli::try_parse_from(["grok-apple2", "--debug-socket", "--debug-mcp"]).unwrap();
+        let config = cli.debug_server().unwrap().unwrap();
+        assert_eq!(config.socket.unwrap().port(), 6503);
+        assert_eq!(config.mcp.unwrap().port(), 6502);
+        let cli = Cli::try_parse_from(["grok-apple2", "--debug-mcp", "0.0.0.0:6502"]).unwrap();
+        assert!(cli.debug_server().is_err());
+    }
 
     #[test]
     fn cli_without_binary_preserves_normal_startup() {
