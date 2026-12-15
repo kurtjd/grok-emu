@@ -1,7 +1,7 @@
 pub(crate) mod game;
 pub(crate) mod keyboard;
 pub(crate) mod speaker;
-pub(crate) mod video;
+pub mod video;
 
 use crate::mem_map;
 use grok_6502::bus::Bus;
