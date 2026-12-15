@@ -1,6 +1,7 @@
 //! Frontend execution policy and inspection data, independent of egui and transport.
 //! Edits require pause and use side-effect-free core APIs; PC edits also require an instruction boundary.
 //! Execution totals track completed instructions and frames since power-on, across CPU resets.
+//! Raster steps stop at the next scanline boundary or blanking entry, even when starting in blanking.
 
 use grok_6502::{
     State, StatusFlags,
@@ -15,7 +16,10 @@ use std::fmt;
 pub enum StepKind {
     Cycle,
     Instruction,
+    Scanline,
     Frame,
+    Hbl,
+    Vbl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,7 +415,7 @@ impl DebugController {
     }
 
     /// Advance at most one frame's worth of cycles, never rendering.
-    /// Long instruction steps yield at frame boundaries and remain cancellable.
+    /// Unfinished steps yield at frame boundaries and remain cancellable.
     pub fn advance(&mut self, machine: &mut Apple2<'_>) -> AdvanceResult {
         let mut result = AdvanceResult::default();
         if self.is_paused() {
@@ -432,6 +436,11 @@ impl DebugController {
                 break;
             }
 
+            let timing_before = matches!(
+                mode,
+                ExecutionState::Stepping(StepKind::Scanline | StepKind::Hbl | StepKind::Vbl)
+            )
+            .then(|| machine.video().timing(machine.frame_cycle()));
             self.skip_breakpoint = None;
             let cpu_was_running = machine.cpu().state() == State::Run;
             result.frame_complete = machine.step_cycle();
@@ -443,6 +452,17 @@ impl DebugController {
             if result.frame_complete {
                 self.total_frames += 1;
             }
+            let video_step_complete = timing_before.is_some_and(|before| {
+                let after = machine.video().timing(machine.frame_cycle());
+                match mode {
+                    ExecutionState::Stepping(StepKind::Scanline) => {
+                        after.scanline != before.scanline
+                    }
+                    ExecutionState::Stepping(StepKind::Hbl) => !before.in_hbl && after.in_hbl,
+                    ExecutionState::Stepping(StepKind::Vbl) => !before.in_vbl && after.in_vbl,
+                    _ => false,
+                }
+            });
 
             result.stopped = self
                 .breakpoint_at(machine)
@@ -463,6 +483,9 @@ impl DebugController {
                     }
                     ExecutionState::Stepping(StepKind::Frame) if result.frame_complete => {
                         Some(StopReason::StepComplete(StepKind::Frame))
+                    }
+                    ExecutionState::Stepping(kind) if video_step_complete => {
+                        Some(StopReason::StepComplete(kind))
                     }
                     _ => None,
                 });
@@ -889,6 +912,132 @@ mod tests {
             snapshot.total_instructions
         );
         assert_eq!(debugger.snapshot(&machine).total_frames, 1);
+    }
+
+    #[test]
+    fn raster_steps_stop_at_exact_boundaries_including_blanking_and_frame_wrap() {
+        let frame = settings::CYCLES_PER_FRAME;
+        for (kind, start, target, expected_cycles) in [
+            (StepKind::Scanline, 0, 65, 65),
+            (StepKind::Scanline, 6 * 65, 7 * 65, 65),
+            (StepKind::Scanline, 6 * 65 + 24, 7 * 65, 41),
+            (StepKind::Scanline, frame - 1, 0, 1),
+            (StepKind::Hbl, 0, 64, 64),
+            (StepKind::Hbl, 24, 64, 40),
+            (StepKind::Hbl, 63, 64, 1),
+            (StepKind::Hbl, 64, 65 + 64, 65),
+            (StepKind::Hbl, frame - 2, frame - 1, 1),
+            (StepKind::Hbl, frame - 1, 64, 65),
+            (StepKind::Vbl, 0, 198 * 65, 198 * 65),
+            (StepKind::Vbl, 6 * 65, 198 * 65, 192 * 65),
+            (StepKind::Vbl, 198 * 65 - 1, 198 * 65, 1),
+            (StepKind::Vbl, 198 * 65, 198 * 65, frame),
+            (StepKind::Vbl, frame - 1, 198 * 65, 198 * 65 + 1),
+        ] {
+            let (mut machine, mut debugger) = setup(&[0xe8, 0x4c, 0x00, 0x08]);
+            while machine.frame_cycle() != start {
+                machine.step_cycle();
+            }
+            let before = debugger.snapshot(&machine);
+            debugger
+                .command(&mut machine, DebugCommand::Step(kind))
+                .unwrap();
+            assert_eq!(machine.frame_cycle(), start);
+            let mut cycles = 0;
+            let mut frames = 0;
+            for _ in 0..2 {
+                let result = debugger.advance(&mut machine);
+                cycles += result.cycles;
+                frames += u64::from(result.frame_complete);
+                if debugger.is_paused() {
+                    assert_eq!(result.stopped, Some(StopReason::StepComplete(kind)));
+                    break;
+                }
+                assert!(result.frame_complete);
+                assert_eq!(result.stopped, None);
+            }
+            assert_eq!(cycles, u32::from(expected_cycles), "{kind:?} from {start}");
+            assert_eq!(machine.frame_cycle(), target, "{kind:?} from {start}");
+            assert_eq!(
+                debugger.state(),
+                ExecutionState::Paused(StopReason::StepComplete(kind))
+            );
+            let after = debugger.snapshot(&machine);
+            assert_eq!(
+                after.total_cycles - before.total_cycles,
+                u64::from(expected_cycles)
+            );
+            assert_eq!(after.total_frames - before.total_frames, frames);
+            assert_eq!(
+                frames,
+                (u64::from(start) + u64::from(expected_cycles)) / u64::from(frame)
+            );
+            assert_eq!(debugger.advance(&mut machine).cycles, 0);
+        }
+    }
+
+    #[test]
+    fn raster_steps_honor_breakpoints_even_at_the_requested_boundary() {
+        for (kind, start, expected_cycles) in [
+            (StepKind::Scanline, 7, 2),
+            (StepKind::Hbl, 7, 2),
+            (StepKind::Vbl, 7, 2),
+            (StepKind::Hbl, 61, 3),
+        ] {
+            let (mut machine, mut debugger) = setup(&[0xea, 0x4c, 0x00, 0x08]);
+            while machine.frame_cycle() != start {
+                machine.step_cycle();
+            }
+            debugger
+                .command(&mut machine, DebugCommand::AddBreakpoint(0x801))
+                .unwrap();
+            debugger
+                .command(&mut machine, DebugCommand::Step(kind))
+                .unwrap();
+            let result = debugger.advance(&mut machine);
+            assert_eq!(result.cycles, expected_cycles);
+            assert_eq!(result.stopped, Some(StopReason::Breakpoint(0x801)));
+            assert_eq!(
+                debugger.state(),
+                ExecutionState::Paused(StopReason::Breakpoint(0x801))
+            );
+            assert!(machine.cpu().is_instruction_boundary());
+            assert_eq!(machine.cpu().registers().pc(), 0x801);
+        }
+    }
+
+    #[test]
+    fn vbl_step_yields_at_frame_wrap_and_can_be_cancelled_or_restarted() {
+        let (mut machine, mut debugger) = setup(&[0xea, 0x4c, 0x00, 0x08]);
+        let vbl_start = 198 * 65;
+        while machine.frame_cycle() != vbl_start {
+            machine.step_cycle();
+        }
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Vbl))
+            .unwrap();
+        let result = debugger.advance(&mut machine);
+        assert_eq!(
+            result.cycles,
+            u32::from(settings::CYCLES_PER_FRAME - vbl_start)
+        );
+        assert!(result.frame_complete);
+        assert_eq!(result.stopped, None);
+        assert_eq!(debugger.state(), ExecutionState::Stepping(StepKind::Vbl));
+        assert_eq!(machine.frame_cycle(), 0);
+        debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+        assert_eq!(debugger.advance(&mut machine).cycles, 0);
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Vbl))
+            .unwrap();
+        let result = debugger.advance(&mut machine);
+        assert_eq!(result.cycles, u32::from(vbl_start));
+        assert!(!result.frame_complete);
+        assert_eq!(
+            result.stopped,
+            Some(StopReason::StepComplete(StepKind::Vbl))
+        );
+        assert_eq!(machine.frame_cycle(), vbl_start);
     }
 
     #[test]
@@ -1485,10 +1634,19 @@ mod tests {
         debugger
             .command(&mut machine, DebugCommand::Resume)
             .unwrap();
-        assert_eq!(
-            debugger.command(&mut machine, DebugCommand::Step(StepKind::Cycle)),
-            Err(DebugError::NotPaused)
-        );
+        for kind in [
+            StepKind::Cycle,
+            StepKind::Instruction,
+            StepKind::Scanline,
+            StepKind::Frame,
+            StepKind::Hbl,
+            StepKind::Vbl,
+        ] {
+            assert_eq!(
+                debugger.command(&mut machine, DebugCommand::Step(kind)),
+                Err(DebugError::NotPaused)
+            );
+        }
         assert!(debugger.is_running());
         debugger
             .command(&mut machine, DebugCommand::AddBreakpoint(0x800))
@@ -1536,6 +1694,41 @@ mod tests {
         }
         fn poke_inh(&mut self, _: u16, _: u8) -> Option<()> {
             None
+        }
+    }
+
+    #[test]
+    fn raster_steps_keep_hardware_clocking_with_a_halted_or_stalled_cpu() {
+        for stalled in [false, true] {
+            let (mut machine, mut debugger) = setup(&[0x02]);
+            if stalled {
+                machine.insert_peripheral(Box::new(HoldReady), 1);
+            } else {
+                debugger
+                    .command(&mut machine, DebugCommand::Step(StepKind::Instruction))
+                    .unwrap();
+                assert_eq!(
+                    debugger.advance(&mut machine).stopped,
+                    Some(StopReason::CpuHalted)
+                );
+            }
+            let instructions = debugger.snapshot(&machine).total_instructions;
+            for kind in [StepKind::Scanline, StepKind::Hbl, StepKind::Vbl] {
+                debugger
+                    .command(&mut machine, DebugCommand::Step(kind))
+                    .unwrap();
+                let result = debugger.advance(&mut machine);
+                assert!(result.cycles > 0);
+                assert_eq!(result.stopped, Some(StopReason::StepComplete(kind)));
+                assert_eq!(debugger.snapshot(&machine).total_instructions, instructions);
+                let timing = machine.video().timing(machine.frame_cycle());
+                match kind {
+                    StepKind::Scanline => assert_eq!(timing.cycle, 0),
+                    StepKind::Hbl => assert_eq!(timing.cycle, 64),
+                    StepKind::Vbl => assert_eq!(timing.scanline, 198),
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 

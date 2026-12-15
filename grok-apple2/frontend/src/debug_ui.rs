@@ -1,5 +1,7 @@
 //! Debugger views and paused-only inline hex drafts. Writes are dispatched, never applied optimistically.
 //! Physical memory inspectors include zero-page storage and a descending byte-by-byte stack.
+//! The video card shows modes, the next fetch, and raster timing, and emits video stepping commands.
+//! Its optional main-display overlay is painted separately from the framebuffer and screenshots.
 
 use crate::cli::parse_address;
 use crate::debugger::{
@@ -8,7 +10,12 @@ use crate::debugger::{
     StepKind, StopReason, byte_text,
 };
 use eframe::egui::{self, Color32, RichText};
-use grok_apple2_core::Apple2;
+use grok_apple2_core::{
+    Apple2,
+    io::video::{ScanMode, Video},
+    settings,
+};
+use std::ops::Range;
 
 const BACKGROUND: Color32 = Color32::from_rgb(10, 12, 15);
 const SURFACE: Color32 = Color32::from_rgb(18, 21, 26);
@@ -21,6 +28,7 @@ const BREAKPOINT_RED: Color32 = Color32::from_rgb(220, 88, 96);
 pub(crate) const CHANGED: Color32 = Color32::from_rgb(158, 213, 255);
 const FIELD: Color32 = Color32::from_rgb(6, 8, 11);
 const SELECTED: Color32 = Color32::from_rgb(26, 46, 70);
+const VIDEO_BLANKING: Color32 = Color32::from_rgb(31, 36, 43);
 const INPUT_FORMAT_HINT: &str = "Value: $HEX, 0xHEX, or decimal";
 const DEFAULT_CODE_ROWS: usize = 12;
 const MIN_CODE_ROWS: usize = 4;
@@ -70,6 +78,291 @@ fn section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) 
             content(ui);
         });
     ui.add_space(4.0);
+}
+
+fn visible_video_ranges(video: &Video) -> [Range<u16>; 2] {
+    // Keep raster dimensions and blanking boundaries sourced from the core, not duplicated formulas.
+    let last = video.timing(settings::CYCLES_PER_FRAME - 1);
+    let cycles = last.cycle + 1;
+    let scanlines = last.scanline + 1;
+    let mut visible_cycles = (0..cycles).filter(|&cycle| !video.timing(cycle).in_hbl);
+    let mut visible_scanlines = (0..scanlines).filter(|&line| !video.timing(line * cycles).in_vbl);
+    let first_cycle = visible_cycles
+        .clone()
+        .next()
+        .expect("Apple II video must have visible horizontal cycles");
+    let last_cycle = visible_cycles
+        .next_back()
+        .expect("Apple II video must have visible horizontal cycles");
+    let first_line = visible_scanlines
+        .clone()
+        .next()
+        .expect("Apple II video must have visible scanlines");
+    let last_line = visible_scanlines
+        .next_back()
+        .expect("Apple II video must have visible scanlines");
+    [first_cycle..last_cycle + 1, first_line..last_line + 1]
+}
+
+fn video_card(
+    ui: &mut egui::Ui,
+    machine: &Apple2<'_>,
+    paused: bool,
+    show_overlay: &mut bool,
+    commands: &mut Vec<DebugCommand>,
+) {
+    let video = machine.video();
+    let frame_cycle = machine.frame_cycle();
+    let timing = video.timing(frame_cycle);
+    let modes = video.modes();
+    let configured = if modes.txt {
+        "TEXT"
+    } else if modes.hires {
+        "HIRES"
+    } else {
+        "LORES"
+    };
+    let output = match video.scan_mode(frame_cycle) {
+        ScanMode::Blank => "BLANK",
+        ScanMode::Text => "TEXT",
+        ScanMode::Lores => "LORES",
+        ScanMode::Hires => "HIRES",
+    };
+    let read_addr = video.read_addr(frame_cycle);
+    let last = video.timing(settings::CYCLES_PER_FRAME - 1);
+    let cycles = last.cycle + 1;
+    let scanlines = last.scanline + 1;
+    let [visible_cycles, visible_lines] = visible_video_ranges(video);
+
+    section(ui, "VIDEO", |ui| {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.horizontal_top(|ui| {
+                let button_width = 64.0;
+                let controls_width = 2.0 * button_width + ui.spacing().item_spacing.x;
+                let readout_width = ui.available_width() - controls_width - ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(readout_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(readout_width);
+                        ui.horizontal_top(|ui| {
+                            let mode_width = 106.0;
+                            let output_width = readout_width - mode_width - ui.spacing().item_spacing.x;
+                            for (width, fields) in [
+                                (mode_width, [
+                                    (
+                                        "MODE",
+                                        format!("{configured}{}", if modes.mixed { " + MIXED" } else { "" }),
+                                        HEADING,
+                                        "Configured mode and MIXED switch state.\n\
+                                         Text mode overrides graphics. In graphics mode, MIXED selects text for the bottom 32 visible scanlines.".to_owned(),
+                                    ),
+                                    (
+                                        "PAGE",
+                                        if modes.pg2 { "2" } else { "1" }.to_owned(),
+                                        HEADING,
+                                        "Selected video memory page, shared by text, lores, and hires modes.".to_owned(),
+                                    ),
+                                ]),
+                                (output_width, [
+                                    (
+                                        "OUTPUT",
+                                        output.to_owned(),
+                                        if output == "BLANK" { MUTED } else { ACCENT },
+                                        "Output at the next machine cycle.\n\
+                                         Mixed-mode text and horizontal/vertical blanking are determined by the core.".to_owned(),
+                                    ),
+                                    (
+                                        "FETCH",
+                                        format!("{read_addr:04X}"),
+                                        TEXT,
+                                        format!(
+                                            "Video RAM address read on the next machine cycle, including during blanking.\n{}",
+                                            numeric_tooltip(read_addr, 16),
+                                        ),
+                                    ),
+                                ]),
+                            ] {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(width);
+                                        for (name, value, color, tooltip) in fields {
+                                            ui.label(RichText::new(name).monospace().small().color(MUTED));
+                                            ui.label(
+                                                RichText::new(value).monospace().size(13.0).strong().color(color),
+                                            ).on_hover_text(tooltip);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(controls_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                    for row in [
+                        [
+                        (
+                            StepKind::Scanline,
+                            "\u{23ED} Line",
+                            "Advance to cycle 0 of the next scanline.",
+                        ),
+                        (
+                            StepKind::Frame,
+                            "\u{23ED} Frame",
+                            "Advance to the next frame boundary (Shift+F10).",
+                        ),
+                        ],
+                        [
+                        (
+                            StepKind::Hbl,
+                            "\u{23ED} HBL",
+                            "Advance to the next horizontal blanking entry.\nIf already in HBL, leave it and stop at the following entry.",
+                        ),
+                        (
+                            StepKind::Vbl,
+                            "\u{23ED} VBL",
+                            "Advance to the next vertical blanking entry.\nIf already in VBL, leave it and stop at the following entry.",
+                        ),
+                        ],
+                    ] {
+                        ui.columns(2, |columns| {
+                        for (column, (kind, label, tooltip)) in columns.iter_mut().zip(row) {
+                        if column
+                            .add_enabled(
+                                paused,
+                                egui::Button::new(label).min_size(egui::vec2(button_width, 24.0)),
+                            )
+                            .on_hover_text(format!("{tooltip}\nBreakpoints can interrupt stepping."))
+                            .on_disabled_hover_text("Pause execution with F5 before stepping.")
+                            .clicked()
+                        {
+                            commands.push(DebugCommand::Step(kind));
+                        }
+                        }
+                        });
+                    }
+                });
+            });
+        });
+        ui.separator();
+        egui::Grid::new("debug_video_timing_readouts")
+            .num_columns(4)
+            .min_col_width(0.0)
+            .spacing(egui::vec2(6.0, 4.0))
+            .show(ui, |ui| {
+                for (name, value, tooltip, signal, active, description) in [
+                    (
+                        "Scanline",
+                        format!("{:03} / {}", timing.scanline, last.scanline),
+                        "Zero-based scanline in the emulated frame, including vertical blanking.",
+                        "VBL",
+                        timing.in_vbl,
+                        "Vertical blanking",
+                    ),
+                    (
+                        "Cycle",
+                        format!("{:02} / {}", timing.cycle, last.cycle),
+                        "Machine cycle within the scanline, not a pixel coordinate.",
+                        "HBL",
+                        timing.in_hbl,
+                        "Horizontal blanking",
+                    ),
+                ] {
+                    ui.label(RichText::new(name).monospace().size(12.0))
+                        .on_hover_text(tooltip);
+                    ui.label(RichText::new(value).monospace().size(12.0))
+                        .on_hover_text(tooltip);
+                    ui.label(
+                        RichText::new(format!(" {signal} {} ", if active { "ON" } else { "OFF" }))
+                            .monospace()
+                            .size(12.0)
+                            .strong()
+                            .color(if active { ACCENT } else { MUTED })
+                            .background_color(if active { SELECTED } else { FIELD }),
+                    )
+                    .on_hover_text(format!(
+                        "{description}: {}.\nRead-only video timing signal.",
+                        if active { "active" } else { "inactive" },
+                    ));
+                    if signal == "VBL" {
+                        ui.checkbox(show_overlay, "Overlay").on_hover_text(
+                            "Show the current scanline and fetch position over the main display.\n\
+                             The line hides during VBL; the dot also hides during HBL.\n\
+                             Saved screenshots are unaffected.",
+                        );
+                    } else {
+                        ui.allocate_space(egui::Vec2::ZERO);
+                    }
+                    ui.end_row();
+                }
+            });
+
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 120.0));
+        ui.interact(
+            rect,
+            egui::Id::new("debug_video_timing_map"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(
+            "Full raster timing, including blanking; not a screen preview.\n\
+             Gray: HBL or VBL. Dark: visible video.\n\
+             The marker shows the next machine cycle to execute.\n\
+             While running, sampling at frame boundaries can make the marker appear stationary.",
+        );
+        let plot = rect.shrink(4.0);
+        let position = |cycle: f32, scanline: f32| {
+            plot.min
+                + egui::vec2(
+                    cycle / f32::from(cycles) * plot.width(),
+                    scanline / f32::from(scanlines) * plot.height(),
+                )
+        };
+        let visible = egui::Rect::from_min_max(
+            position(
+                f32::from(visible_cycles.start),
+                f32::from(visible_lines.start),
+            ),
+            position(f32::from(visible_cycles.end), f32::from(visible_lines.end)),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(plot, 0, VIDEO_BLANKING);
+        painter.rect_filled(visible, 0, FIELD);
+        painter.rect_stroke(
+            plot,
+            0,
+            egui::Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            visible,
+            0,
+            egui::Stroke::new(1.0, MUTED.gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            visible.center(),
+            egui::Align2::CENTER_CENTER,
+            "VISIBLE",
+            egui::FontId::monospace(10.0),
+            MUTED,
+        );
+        let marker = position(
+            f32::from(timing.cycle) + 0.5,
+            f32::from(timing.scanline) + 0.5,
+        );
+        painter.hline(
+            plot.x_range(),
+            marker.y,
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.3)),
+        );
+        painter.circle(marker, 3.0, ACCENT, egui::Stroke::new(1.0, BACKGROUND));
+    });
 }
 
 fn breakpoint_gutter(
@@ -179,7 +472,10 @@ fn step_name(kind: StepKind) -> &'static str {
     match kind {
         StepKind::Cycle => "Cycle",
         StepKind::Instruction => "Instruction",
+        StepKind::Scanline => "Scanline",
         StepKind::Frame => "Frame",
+        StepKind::Hbl => "HBL",
+        StepKind::Vbl => "VBL",
     }
 }
 
@@ -494,6 +790,7 @@ pub struct DebugUi {
     changed_flags: u8,
     editor: Option<ValueEditor>,
     code_view: CodeView,
+    show_scanline_overlay: bool,
 }
 
 impl Default for DebugUi {
@@ -516,11 +813,43 @@ impl Default for DebugUi {
             changed_flags: 0,
             editor: None,
             code_view: CodeView::default(),
+            show_scanline_overlay: false,
         }
     }
 }
 
 impl DebugUi {
+    pub fn display_overlay(&self, ui: &egui::Ui, machine: &Apple2<'_>, image: egui::Rect) {
+        if !self.show_scanline_overlay {
+            return;
+        }
+        let timing = machine.video().timing(machine.frame_cycle());
+        if timing.in_vbl {
+            return;
+        }
+        let [cycles, lines] = visible_video_ranges(machine.video());
+        let y = image.top()
+            + (f32::from(timing.scanline - lines.start) + 0.5) / lines.len() as f32
+                * image.height();
+        let painter = ui.painter().with_clip_rect(image.intersect(ui.clip_rect()));
+        painter.hline(
+            image.x_range(),
+            y,
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
+        );
+        if !timing.in_hbl {
+            let x = image.left()
+                + (f32::from(timing.cycle - cycles.start) + 0.5) / cycles.len() as f32
+                    * image.width();
+            painter.circle(
+                egui::pos2(x, y),
+                3.0,
+                ACCENT,
+                egui::Stroke::new(1.0, BACKGROUND),
+            );
+        }
+    }
+
     pub fn any_open(&self) -> bool {
         self.open || self.ram.open || self.rom.open || self.zero_page.open || self.stack.open
     }
@@ -556,8 +885,8 @@ impl DebugUi {
         }
         self.observe(snapshot);
         egui::Panel::right("debugger")
-            .default_size(360.0)
-            .size_range(310.0..=540.0)
+            .default_size(350.0)
+            .size_range(350.0..=540.0)
             .resizable(true)
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(12))
             .show(ui, |ui| {
@@ -661,7 +990,6 @@ impl DebugUi {
                     for (kind, shortcut) in [
                         (StepKind::Cycle, "F8"),
                         (StepKind::Instruction, "F10"),
-                        (StepKind::Frame, "Shift+F10"),
                     ] {
                         if ui
                             .add_enabled(
@@ -691,6 +1019,7 @@ impl DebugUi {
                         self.registers(ui, snapshot, &mut commands);
                         self.code(ui, snapshot, machine, &mut commands);
                         self.bus(ui, snapshot, &mut commands);
+                        video_card(ui, machine, paused, &mut self.show_scanline_overlay, &mut commands);
                         self.memory(ui, machine, paused, &mut commands);
                         section(ui, "PC BREAKPOINTS", |ui| {
                             ui.horizontal(|ui| {
@@ -1940,6 +2269,29 @@ mod tests {
             },
         );
         (commands, output)
+    }
+
+    fn draw_main_display(
+        ctx: &egui::Context,
+        view: &DebugUi,
+        display: &crate::video::Display,
+        machine: &Apple2<'_>,
+        size: egui::Vec2,
+    ) -> (egui::Rect, egui::FullOutput) {
+        let mut image = egui::Rect::NOTHING;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    image = display.draw(ui);
+                    view.display_overlay(ui, machine, image);
+                });
+            },
+        );
+        (image, output)
     }
 
     fn click(
@@ -3377,7 +3729,16 @@ mod tests {
             ..Default::default()
         };
         let mut debugger = DebugController::default();
-        assert!(click(&ctx, &mut view, &debugger, &machine, "\u{23ED} Cycle").is_empty());
+        for label in [
+            "\u{23ED} Cycle",
+            "\u{23ED} Instruction",
+            "\u{23ED} Line",
+            "\u{23ED} Frame",
+            "\u{23ED} HBL",
+            "\u{23ED} VBL",
+        ] {
+            assert!(click(&ctx, &mut view, &debugger, &machine, label).is_empty());
+        }
         assert_eq!(
             click(&ctx, &mut view, &debugger, &machine, "\u{23F8}"),
             vec![DebugCommand::Pause]
@@ -3389,13 +3750,27 @@ mod tests {
                 "\u{23ED} Instruction",
                 DebugCommand::Step(StepKind::Instruction),
             ),
+            ("\u{23ED} Line", DebugCommand::Step(StepKind::Scanline)),
             ("\u{23ED} Frame", DebugCommand::Step(StepKind::Frame)),
+            ("\u{23ED} HBL", DebugCommand::Step(StepKind::Hbl)),
+            ("\u{23ED} VBL", DebugCommand::Step(StepKind::Vbl)),
             ("\u{25B6}", DebugCommand::Resume),
         ] {
             assert_eq!(
                 click(&ctx, &mut view, &debugger, &machine, label),
                 vec![command]
             );
+        }
+        debugger
+            .command(&mut machine, DebugCommand::Step(StepKind::Scanline))
+            .unwrap();
+        for label in [
+            "\u{23ED} Line",
+            "\u{23ED} Frame",
+            "\u{23ED} HBL",
+            "\u{23ED} VBL",
+        ] {
+            assert!(click(&ctx, &mut view, &debugger, &machine, label).is_empty());
         }
         assert_eq!(machine.frame_cycle(), 0);
     }
@@ -4253,6 +4628,561 @@ mod tests {
     }
 
     #[test]
+    fn video_overlay_toggle_is_default_off_and_works_while_running_or_paused() {
+        let mut machine = machine();
+        let ctx = egui::Context::default();
+        let mut view = DebugUi {
+            open: true,
+            ..Default::default()
+        };
+        let mut debugger = DebugController::default();
+        assert!(!view.show_scanline_overlay);
+        for paused in [false, true] {
+            if paused {
+                debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+            }
+            let before = debugger.snapshot(&machine);
+            let frame_cycle = machine.frame_cycle();
+            assert!(click(&ctx, &mut view, &debugger, &machine, "Overlay").is_empty());
+            assert!(view.show_scanline_overlay);
+            view.open = false;
+            draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            assert!(view.show_scanline_overlay);
+            view.open = true;
+            assert!(click(&ctx, &mut view, &debugger, &machine, "Overlay").is_empty());
+            assert!(!view.show_scanline_overlay);
+            assert_eq!(machine.frame_cycle(), frame_cycle);
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+            assert_eq!(after.execution, before.execution);
+        }
+    }
+
+    #[test]
+    fn main_display_overlay_tracks_visible_raster_and_letterboxing_in_both_aspects() {
+        for aspect in [
+            crate::gui::ScreenAspect::Square,
+            crate::gui::ScreenAspect::FourThree,
+        ] {
+            for size in [egui::vec2(1000.0, 400.0), egui::vec2(500.0, 900.0)] {
+                let mut machine = machine();
+                let ctx = egui::Context::default();
+                let mut display = crate::video::Display::new(&ctx);
+                display.set_aspect(aspect);
+                let mut view = DebugUi::default();
+                let (_, output) = draw_main_display(&ctx, &view, &display, &machine, size);
+                assert!(!output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Circle(_) | egui::Shape::LineSegment { .. }
+                )));
+                view.show_scanline_overlay = true;
+                for (line, cycle, show_line, show_dot) in [
+                    (0, 24, false, false),
+                    (6, 0, true, false),
+                    (6, 23, true, false),
+                    (6, 24, true, true),
+                    (6, 63, true, true),
+                    (6, 64, true, false),
+                    (197, 63, true, true),
+                    (198, 24, false, false),
+                ] {
+                    while machine.frame_cycle() != line * 65 + cycle {
+                        machine.step_cycle();
+                    }
+                    let frame_cycle = machine.frame_cycle();
+                    let (image, output) = draw_main_display(&ctx, &view, &display, &machine, size);
+                    let painted_image = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                            _ => None,
+                        })
+                        .expect("Main display must paint the existing image texture");
+                    assert!(
+                        image.min.distance(painted_image.min) < 0.01
+                            && image.max.distance(painted_image.max) < 0.01,
+                        "Overlay bounds must match the painted image, not its letterbox: {image:?}, {painted_image:?}"
+                    );
+                    let expected_aspect = match aspect {
+                        crate::gui::ScreenAspect::Square => 280.0 / 192.0,
+                        crate::gui::ScreenAspect::FourThree => 4.0 / 3.0,
+                    };
+                    assert!((image.width() / image.height() - expected_aspect).abs() < 0.0001);
+                    let guide = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == ACCENT.gamma_multiply(0.65) =>
+                        {
+                            Some((points, shape.clip_rect))
+                        }
+                        _ => None,
+                    });
+                    let dot = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(circle) if circle.fill == ACCENT => {
+                            Some((circle.center, shape.clip_rect))
+                        }
+                        _ => None,
+                    });
+                    assert_eq!(guide.is_some(), show_line, "Line at ({line}, {cycle})");
+                    assert_eq!(dot.is_some(), show_dot, "Dot at ({line}, {cycle})");
+                    if let Some((points, clip)) = guide {
+                        let y = image.top() + (f32::from(line - 6) + 0.5) / 192.0 * image.height();
+                        assert!(points[0].distance(egui::pos2(image.left(), y)) < 0.01);
+                        assert!(points[1].distance(egui::pos2(image.right(), y)) < 0.01);
+                        assert_eq!(clip, image);
+                    }
+                    if let Some((center, clip)) = dot {
+                        let expected = image.min
+                            + egui::vec2(
+                                (f32::from(cycle - 24) + 0.5) / 40.0 * image.width(),
+                                (f32::from(line - 6) + 0.5) / 192.0 * image.height(),
+                            );
+                        assert!(center.distance(expected) < 0.01);
+                        assert_eq!(clip, image);
+                    }
+                    assert!(
+                        output.textures_delta.set.is_empty(),
+                        "Painting the overlay must not upload or mutate the framebuffer texture"
+                    );
+                    assert_eq!(machine.frame_cycle(), frame_cycle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn main_display_overlay_does_not_change_saved_screenshot_pixels() {
+        let ctx = egui::Context::default();
+        let mut machine = machine();
+        for _ in 0..6 * 65 + 24 {
+            machine.step_cycle();
+        }
+        let mut display = crate::video::Display::new(&ctx);
+        display.update(&vec![0x123456; 280 * 192]);
+        let view = DebugUi {
+            show_scanline_overlay: true,
+            ..Default::default()
+        };
+        let (_, output) =
+            draw_main_display(&ctx, &view, &display, &machine, egui::vec2(800.0, 600.0));
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Circle(circle) if circle.fill == ACCENT
+        )));
+        let path = std::env::temp_dir().join(format!(
+            "grok-scanline-overlay-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        display.save_png(&path);
+        let screenshot = image::open(&path).unwrap().to_rgba8();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(screenshot.dimensions(), (280 * 3, 192 * 3));
+        assert!(
+            screenshot
+                .pixels()
+                .all(|pixel| pixel.0 == [0x12, 0x34, 0x56, 0xff])
+        );
+    }
+
+    #[test]
+    fn video_timing_map_tracks_blanking_edges_and_frame_wrap_without_mutating_the_machine() {
+        let ctx = egui::Context::default();
+        let mut machine = machine();
+        let debugger = DebugController::default();
+        let mut elapsed = 0;
+        for (target, line, cycle, hbl, vbl) in [
+            (0_u32, 0_u16, 0_u16, true, true),
+            (23, 0, 23, true, true),
+            (24, 0, 24, false, true),
+            (64, 0, 64, true, true),
+            (65, 1, 0, true, true),
+            (6 * 65 + 23, 6, 23, true, false),
+            (6 * 65 + 24, 6, 24, false, false),
+            (6 * 65 + 63, 6, 63, false, false),
+            (6 * 65 + 64, 6, 64, true, false),
+            (197 * 65 + 63, 197, 63, false, false),
+            (198 * 65, 198, 0, true, true),
+            (
+                u32::from(settings::CYCLES_PER_FRAME) - 1,
+                261,
+                64,
+                true,
+                true,
+            ),
+            (u32::from(settings::CYCLES_PER_FRAME), 0, 0, true, true),
+        ] {
+            while elapsed < target {
+                machine.step_cycle();
+                elapsed += 1;
+            }
+            let before = debugger.snapshot(&machine);
+            let frame_cycle = machine.frame_cycle();
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                style(ui);
+                ui.set_width(320.0);
+                video_card(ui, &machine, false, &mut false, &mut Vec::new());
+            });
+            let scanline_value = format!("{line:03} / 261");
+            let cycle_value = format!("{cycle:02} / 64");
+            let scanline_rect = text_bounds(&output, "Scanline");
+            let cycle_rect = text_bounds(&output, "Cycle");
+            let scanline_value_rect = text_bounds(&output, &scanline_value);
+            let cycle_value_rect = text_bounds(&output, &cycle_value);
+            let vbl_rect = text_bounds(&output, if vbl { " VBL ON " } else { " VBL OFF " });
+            let hbl_rect = text_bounds(&output, if hbl { " HBL ON " } else { " HBL OFF " });
+            let overlay = text_bounds(&output, "Overlay");
+            assert!(
+                overlay.right() <= 320.0 && overlay.height() <= 20.0,
+                "The overlay toggle must fit even when blanking badges widen to OFF: {overlay:?}"
+            );
+            assert!(cycle_rect.top() > scanline_rect.bottom());
+            for (top, bottom) in [
+                (scanline_rect, cycle_rect),
+                (scanline_value_rect, cycle_value_rect),
+                (vbl_rect, hbl_rect),
+            ] {
+                assert!(
+                    (top.left() - bottom.left()).abs() <= 1.5,
+                    "Timing labels, values, and flags must align in columns: {top:?}, {bottom:?}"
+                );
+            }
+            for (label, value, flag) in [
+                (scanline_rect, scanline_value_rect, vbl_rect),
+                (cycle_rect, cycle_value_rect, hbl_rect),
+            ] {
+                assert!(label.right() < value.left() && value.right() < flag.left());
+                assert!(
+                    (value.center().y - flag.center().y).abs() <= 1.5,
+                    "Each blanking flag must share the correct counter row: {value:?}, {flag:?}"
+                );
+            }
+            assert!(contains_text(
+                &output,
+                if hbl { "HBL ON" } else { "HBL OFF" }
+            ));
+            assert!(contains_text(
+                &output,
+                if vbl { "VBL ON" } else { "VBL OFF" }
+            ));
+
+            let plot = ctx
+                .read_response(egui::Id::new("debug_video_timing_map"))
+                .expect("Timing map must be present")
+                .rect
+                .shrink(4.0);
+            assert!(
+                output.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill == VIDEO_BLANKING && rect.rect == plot
+                )),
+                "Timing map must shade blanking"
+            );
+            let visible = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == FIELD && plot.contains_rect(rect.rect) =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("Timing map must show the visible raster");
+            for (actual, expected) in [
+                ((visible.left() - plot.left()) / plot.width(), 24.0 / 65.0),
+                ((visible.right() - plot.left()) / plot.width(), 64.0 / 65.0),
+                ((visible.top() - plot.top()) / plot.height(), 6.0 / 262.0),
+                (
+                    (visible.bottom() - plot.top()) / plot.height(),
+                    198.0 / 262.0,
+                ),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 0.0001,
+                    "Blanking boundaries must use the actual counter proportions: {actual} != {expected}"
+                );
+            }
+            let marker = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) if circle.fill == ACCENT => Some(circle.center),
+                    _ => None,
+                })
+                .expect("Timing map must show the current machine cycle");
+            let expected = plot.min
+                + egui::vec2(
+                    (f32::from(cycle) + 0.5) / 65.0 * plot.width(),
+                    (f32::from(line) + 0.5) / 262.0 * plot.height(),
+                );
+            assert!(
+                marker.distance(expected) < 0.01,
+                "Marker must follow raw counters at cycle {target}: {marker:?} != {expected:?}"
+            );
+            assert_eq!(visible.contains(marker), !hbl && !vbl);
+            assert_eq!(machine.frame_cycle(), frame_cycle);
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+        }
+    }
+
+    #[test]
+    fn video_card_follows_mode_switches_mixed_output_and_fetch_addresses() {
+        for (switches, configured, graphics, page, first_fetch) in [
+            (
+                &[0xc051_u16, 0xc052, 0xc054][..],
+                "TEXT",
+                "TEXT",
+                "1",
+                0x0400_u16,
+            ),
+            (
+                &[0xc050, 0xc056, 0xc053, 0xc055][..],
+                "LORES + MIXED",
+                "LORES",
+                "2",
+                0x0800,
+            ),
+            (
+                &[0xc050, 0xc057, 0xc052, 0xc055][..],
+                "HIRES",
+                "HIRES",
+                "2",
+                0x4000,
+            ),
+            (
+                &[0xc050, 0xc057, 0xc053, 0xc054][..],
+                "HIRES + MIXED",
+                "HIRES",
+                "1",
+                0x2000,
+            ),
+            (
+                &[0xc051, 0xc057, 0xc053, 0xc055][..],
+                "TEXT + MIXED",
+                "TEXT",
+                "2",
+                0x4000,
+            ),
+        ] {
+            let mut machine = machine();
+            let mut program = Vec::new();
+            for address in switches {
+                let [lo, hi] = address.to_le_bytes();
+                program.extend([0xad, lo, hi]);
+            }
+            let [lo, hi] = (0x0800 + u16::try_from(program.len()).unwrap()).to_le_bytes();
+            program.extend([0x4c, lo, hi]);
+            machine.load_ram_direct(0x0800, &program).unwrap();
+            machine.reset_at(Some(0x0800));
+            step_instruction(&mut machine);
+            for _ in switches {
+                step_instruction(&mut machine);
+            }
+            let ctx = egui::Context::default();
+            for (line, cycle, blank, bottom_text) in [
+                (6, 23, true, false),
+                (6, 24, false, false),
+                (6, 25, false, false),
+                (6, 64, true, false),
+                (165, 63, false, false),
+                (166, 24, false, true),
+                (197, 63, false, true),
+                (198, 24, true, false),
+            ] {
+                let frame_cycle = line * 65 + cycle;
+                while machine.frame_cycle() < frame_cycle {
+                    machine.step_cycle();
+                }
+                let fetch = machine.video().read_addr(frame_cycle);
+                if line == 6 && cycle == 24 {
+                    assert_eq!(fetch, first_fetch);
+                }
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    style(ui);
+                    ui.set_width(320.0);
+                    video_card(ui, &machine, false, &mut false, &mut Vec::new());
+                });
+                let labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let expected_output = if blank {
+                    "BLANK"
+                } else if bottom_text && machine.video().modes().mixed {
+                    "TEXT"
+                } else {
+                    graphics
+                };
+                for (heading, value) in [
+                    ("MODE", configured),
+                    ("PAGE", page),
+                    ("OUTPUT", expected_output),
+                    ("FETCH", &format!("{fetch:04X}")),
+                ] {
+                    assert!(
+                        labels.windows(2).any(|pair| pair == [heading, value]),
+                        "{heading} must show {value} for {configured}, page {page}, position ({line}, {cycle}): {labels:?}"
+                    );
+                }
+                let mode_rect = text_bounds(&output, configured);
+                let button = widget_rect(&output, "\u{23ED} Line");
+                assert!(
+                    mode_rect.right() < button.left(),
+                    "Long configured modes must not collide with the step buttons: {mode_rect:?}, {button:?}"
+                );
+                assert!(button.right() <= 320.0);
+                assert!(mode_rect.height() <= 20.0, "Configured modes must not wrap");
+                assert!(mode_rect.top() > text_bounds(&output, "MODE").bottom());
+                assert!(mode_rect.right() < text_bounds(&output, "OUTPUT").left());
+                assert_eq!(machine.frame_cycle(), frame_cycle);
+            }
+        }
+    }
+
+    #[test]
+    fn video_card_fits_narrow_layouts_and_remains_read_only() {
+        let mut machine = machine();
+        for width in [320.0, 342.0, 472.0] {
+            let ctx = egui::Context::default();
+            let mut bounds = egui::Rect::NOTHING;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                style(ui);
+                ui.set_width(width);
+                bounds = ui.max_rect();
+                video_card(ui, &machine, false, &mut false, &mut Vec::new());
+            });
+            for label in [
+                "VIDEO",
+                "MODE",
+                "PAGE",
+                "TEXT",
+                "1",
+                "OUTPUT",
+                "BLANK",
+                "FETCH",
+                &format!("{:04X}", machine.video().read_addr(machine.frame_cycle())),
+                "Scanline",
+                "000 / 261",
+                "Cycle",
+                "00 / 64",
+                " HBL ON ",
+                " VBL ON ",
+                "Overlay",
+                "\u{23ED} Line",
+                "\u{23ED} Frame",
+                "\u{23ED} HBL",
+                "\u{23ED} VBL",
+            ] {
+                let text = text_bounds(&output, label);
+                assert!(
+                    text.left() >= bounds.left() && text.right() <= bounds.right(),
+                    "{label} must fit a {width}-point card: {text:?}, {bounds:?}"
+                );
+            }
+            let map = ctx
+                .read_response(egui::Id::new("debug_video_timing_map"))
+                .expect("Timing map must be present");
+            assert!(map.rect.right() <= bounds.right());
+            assert!(map.rect.height() <= 120.0);
+            let line = widget_rect(&output, "\u{23ED} Line");
+            let frame = widget_rect(&output, "\u{23ED} Frame");
+            let hbl = widget_rect(&output, "\u{23ED} HBL");
+            let vbl = widget_rect(&output, "\u{23ED} VBL");
+            for (button, label) in [
+                (line, "\u{23ED} Line"),
+                (frame, "\u{23ED} Frame"),
+                (hbl, "\u{23ED} HBL"),
+                (vbl, "\u{23ED} VBL"),
+            ] {
+                assert!(button.width() <= 64.1);
+                assert!(
+                    button.contains_rect(text_bounds(&output, label)),
+                    "Compact step buttons must contain their full icon and label"
+                );
+            }
+            let mode = text_bounds(&output, "MODE");
+            let page = text_bounds(&output, "PAGE");
+            let output_label = text_bounds(&output, "OUTPUT");
+            let fetch_label = text_bounds(&output, "FETCH");
+            let fetch = text_bounds(
+                &output,
+                &format!("{:04X}", machine.video().read_addr(machine.frame_cycle())),
+            );
+            assert!((mode.top() - output_label.top()).abs() < 0.1);
+            assert!((page.top() - fetch_label.top()).abs() < 0.1);
+            assert!(output_label.left() > text_bounds(&output, "TEXT").right());
+            assert!(fetch_label.left() > text_bounds(&output, "1").right());
+            assert!(line.left() > output_label.right().max(fetch.right()));
+            assert!((line.top() - frame.top()).abs() < 0.1);
+            assert!((hbl.top() - vbl.top()).abs() < 0.1);
+            assert!((line.left() - hbl.left()).abs() < 0.1);
+            assert!((frame.left() - vbl.left()).abs() < 0.1);
+            assert!(frame.left() > line.right());
+            assert!(
+                (frame.right() - bounds.right() + 11.0).abs() <= 1.0,
+                "Buttons must use the right edge of the card: {frame:?}, {bounds:?}"
+            );
+            assert!(line.top() > text_bounds(&output, "VIDEO").bottom());
+            assert!(
+                (line.top() - mode.top()).abs() < 4.0,
+                "The 2x2 step controls must stay beside the readouts, never below them"
+            );
+            assert!(hbl.top() > frame.bottom());
+            assert!(
+                vbl.bottom().max(fetch.bottom()) - line.top() <= 76.0,
+                "Readouts and 2x2 step buttons must fit a header no taller than 76 points"
+            );
+            assert!(vbl.bottom() < text_bounds(&output, "Scanline").top());
+            let card = widget_rect(&output, "VIDEO");
+            assert!(
+                card.bottom() - map.rect.bottom() <= 12.0,
+                "The raster map must end the card without a separate button footer"
+            );
+        }
+
+        let ctx = egui::Context::default();
+        let mut view = DebugUi {
+            open: true,
+            ..Default::default()
+        };
+        let mut debugger = DebugController::default();
+        for paused in [false, true] {
+            if paused {
+                debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+            }
+            let before = debugger.snapshot(&machine);
+            let frame_cycle = machine.frame_cycle();
+            let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            assert!(
+                text_bounds(&output, "VIDEO").top()
+                    > text_bounds(&output, "BUS / SIGNALS").bottom()
+            );
+            let fetch = format!("{:04X}", machine.video().read_addr(machine.frame_cycle()));
+            for label in [
+                "TEXT", "1", "BLANK", &fetch, " HBL ON ", " VBL ON ", "VISIBLE",
+            ] {
+                assert!(click(&ctx, &mut view, &debugger, &machine, label).is_empty());
+            }
+            assert_eq!(machine.frame_cycle(), frame_cycle);
+            let after = debugger.snapshot(&machine);
+            assert_eq!(after.registers, before.registers);
+            assert_eq!(after.bus, before.bus);
+            assert_eq!(after.execution, before.execution);
+        }
+    }
+
+    #[test]
     fn execution_counters_are_in_the_header_instead_of_a_timing_section() {
         let mut machine = machine();
         machine
@@ -4306,7 +5236,121 @@ mod tests {
             assert!(label.right() < value.left());
             assert!((label.center().y - value.center().y).abs() < 1.0);
         }
-        assert!(!contains_text(&output, "TIMING"));
+        assert!(text_bounds(&output, "VIDEO").top() > frames.bottom());
+        assert!(!output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "TIMING")
+        }));
+    }
+
+    #[test]
+    fn video_controls_stay_beside_readouts_at_the_minimum_sidebar_width() {
+        let mut machine = machine();
+        machine
+            .load_ram_direct(
+                0x800,
+                &[
+                    0xad, 0x50, 0xc0, 0xad, 0x57, 0xc0, 0xad, 0x53, 0xc0, 0x4c, 0x09, 0x08,
+                ],
+            )
+            .unwrap();
+        machine.reset_at(Some(0x800));
+        for _ in 0..4 {
+            step_instruction(&mut machine);
+        }
+        let ctx = egui::Context::default();
+        let mut view = DebugUi {
+            open: true,
+            ..Default::default()
+        };
+        let mut debugger = DebugController::default();
+        debugger.command(&mut machine, DebugCommand::Pause).unwrap();
+        let panel_rect = || {
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("debugger"))
+                .expect("Debugger panel must be open")
+                .outer_rect
+        };
+        for _ in 0..3 {
+            draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        }
+        for (offset, expected) in [(-60.0, 410.0), (240.0, 350.0)] {
+            let start = panel_rect().left_center();
+            let end = start + egui::vec2(offset, 0.0);
+            draw(
+                &ctx,
+                &mut view,
+                &debugger,
+                &machine,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            draw(
+                &ctx,
+                &mut view,
+                &debugger,
+                &machine,
+                vec![egui::Event::PointerMoved(end)],
+            );
+            draw(
+                &ctx,
+                &mut view,
+                &debugger,
+                &machine,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for _ in 0..3 {
+                draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+            }
+            assert!(
+                (panel_rect().width() - expected).abs() <= 1.0,
+                "Sidebar resizing must honor the new minimum: {:?}",
+                panel_rect()
+            );
+        }
+        let (_, output) = draw(&ctx, &mut view, &debugger, &machine, Vec::new());
+        let mode = text_bounds(&output, "HIRES + MIXED");
+        let output_label = text_bounds(&output, "OUTPUT");
+        let line = widget_rect(&output, "\u{23ED} Line");
+        let frame = widget_rect(&output, "\u{23ED} Frame");
+        let hbl = widget_rect(&output, "\u{23ED} HBL");
+        let vbl = widget_rect(&output, "\u{23ED} VBL");
+        assert!(mode.height() <= 20.0);
+        assert!(mode.right() < output_label.left());
+        assert!(output_label.right() < line.left());
+        assert!((line.top() - text_bounds(&output, "MODE").top()).abs() < 4.0);
+        assert!((line.top() - frame.top()).abs() < 0.1);
+        assert!((hbl.top() - vbl.top()).abs() < 0.1);
+        assert!(frame.right() < panel_rect().right());
+        for label in [
+            "HIRES + MIXED",
+            "OUTPUT",
+            "BLANK",
+            "FETCH",
+            "\u{23ED} Line",
+            "\u{23ED} Frame",
+            "\u{23ED} HBL",
+            "\u{23ED} VBL",
+        ] {
+            let text = text_bounds(&output, label);
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(painted)
+                    if painted.galley.text() == label && shape.clip_rect.contains_rect(text))
+                }),
+                "Video header must remain unclipped at the minimum sidebar width: {label}"
+            );
+        }
     }
 
     #[test]

@@ -3,6 +3,27 @@ mod ntsc;
 use grok_6502::bus::Bus;
 use ntsc::Ntsc;
 
+macro_rules! vscan_raw {
+    ($cycle:expr) => {
+        (($cycle) / HSCAN_MAX) % VSCAN_MAX
+    };
+}
+
+macro_rules! vscan {
+    ($cycle:expr) => {
+        // Sather 3-12
+        // The vertical scan counter is in range 011111010-111111111,
+        // so we just add 0xFA to offset it into that range always
+        vscan_raw!($cycle) + 0xFA
+    };
+}
+
+macro_rules! hscan {
+    ($cycle:expr) => {
+        ($cycle) % HSCAN_MAX
+    };
+}
+
 const BLOCK_ROWS: usize = 24;
 const BLOCK_COLS: usize = 40;
 const BLOCK_WIDTH: usize = 7;
@@ -82,6 +103,7 @@ impl Frame {
     }
 }
 
+/// Apple II video generator.
 pub struct Video {
     phase1: bool,
     char_rom: [u8; CHAR_ROM_SIZE],
@@ -89,13 +111,112 @@ pub struct Video {
     frame: Frame,
     frame_count: u32,
     flash: bool,
-    txt_mode: bool,
-    hires_mode: bool,
-    mixed_mode: bool,
-    use_pg2: bool,
+    modes: Modes,
+}
+
+/// Video graphics mode state.
+///
+/// The video generator can be in certain combinations of these states,
+/// hence why we don't use a single state variable.
+pub struct Modes {
+    /// True if in TEXT mode.
+    pub txt: bool,
+    /// True if in HIRES mode.
+    pub hires: bool,
+    /// True if in MIXED mode.
+    pub mixed: bool,
+    /// True if using page 2.
+    pub pg2: bool,
+}
+
+/// The current mode the scanner is in.
+///
+/// Although the video generator can be in multiple [`Modes`] simultaneously,
+/// the scanline only sees one mode at a time.
+pub enum ScanMode {
+    /// The scanline is in VBL or HBL.
+    Blank,
+    /// TEXT mode.
+    Text,
+    /// LORES mode.
+    Lores,
+    /// HIRES mode.
+    Hires,
+}
+
+impl Default for Modes {
+    fn default() -> Self {
+        Self {
+            txt: true,
+            hires: false,
+            mixed: false,
+            pg2: false,
+        }
+    }
+}
+
+/// A snapshot of video generator timing.
+pub struct Timing {
+    /// The current vertical scanline.
+    pub scanline: u16,
+    /// The current horizontal cycle within the scanline.
+    pub cycle: u16,
+    /// True if currently in vertical blank (VBL).
+    pub in_vbl: bool,
+    /// True if currently in horizontal blank (HBL).
+    pub in_hbl: bool,
 }
 
 impl Video {
+    /// Return a [`Timing`] snapshot given the current frame cycle.
+    pub fn timing(&self, cycle: u16) -> Timing {
+        Timing {
+            scanline: vscan_raw!(cycle),
+            cycle: hscan!(cycle),
+            in_vbl: self.in_vbl(vscan!(cycle)),
+            in_hbl: self.in_hbl(hscan!(cycle)),
+        }
+    }
+
+    /// Return the current graphics [`Modes`] of the video generator.
+    pub fn modes(&self) -> &Modes {
+        &self.modes
+    }
+
+    /// Returns the graphics mode the scanline sees from the given cycle.
+    pub fn scan_mode(&self, cycle: u16) -> ScanMode {
+        if self.in_hbl(hscan!(cycle)) || self.in_vbl(vscan!(cycle)) {
+            ScanMode::Blank
+        } else if self.modes.txt || (!Self::in_hires_time(vscan!(cycle)) && self.modes.mixed) {
+            ScanMode::Text
+        } else if self.modes.hires {
+            ScanMode::Hires
+        } else {
+            ScanMode::Lores
+        }
+    }
+
+    /// Return the memory address the video generator will read from on the given cycle.
+    pub fn read_addr(&self, cycle: u16) -> u16 {
+        let vscan = vscan!(cycle);
+        let hscan = hscan!(cycle);
+
+        // Sather 3-12
+        let addr = self.vram_base_addr(vscan, hscan);
+
+        if self.modes.mixed && self.modes.hires {
+            if Self::in_hires_time(vscan) {
+                self.vram_hires_addr(addr, vscan)
+            } else {
+                self.vram_lores_addr(addr, hscan)
+            }
+        } else if self.modes.hires {
+            self.vram_hires_addr(addr, vscan)
+        } else {
+            self.vram_lores_addr(addr, hscan)
+        }
+    }
+
     pub(crate) fn new(char_rom: [u8; CHAR_ROM_SIZE]) -> Self {
         // We do this to be consistent with how hires pixels are represented.
         // Basically, hires bytes represent dots in reverse order,
@@ -111,55 +232,31 @@ impl Video {
             frame: Frame::new(),
             frame_count: 0,
             flash: false,
-            txt_mode: true,
-            hires_mode: false,
-            mixed_mode: false,
-            use_pg2: false,
+            modes: Modes::default(),
         }
     }
 
-    pub(crate) fn tick(&mut self, vscan: u16, hscan: u16, bus: &mut dyn Bus) {
-        // Sather 3-12
-        // The vertical scan counter is in range 011111010-111111111,
-        // so we just add 0xFA to offset it into that range always
-        let vscan = vscan + 0xFA;
-
+    fn in_hires_time(vscan: u16) -> bool {
         // Sather 5-13
         // These two bits tell us if we are in "HIRES time" in mixed mode,
         // which is useful for determining if we are drawing a character or hires byte
         let (v2, v4) = ((vscan >> 5) & 1, (vscan >> 7) & 1);
-        let hires_time = (v4 == 0) || (v2 == 0);
+        (v4 == 0) || (v2 == 0)
+    }
 
+    pub(crate) fn tick(&mut self, cycle: u16, bus: &mut dyn Bus) {
         if self.phase1 {
-            // Sather 3-12
-            let addr = self.vram_base_addr(vscan, hscan);
-
-            let addr = if self.mixed_mode && self.hires_mode {
-                if hires_time {
-                    self.vram_hires_addr(addr, vscan)
-                } else {
-                    self.vram_lores_addr(addr, hscan)
-                }
-            } else if self.hires_mode {
-                self.vram_hires_addr(addr, vscan)
-            } else {
-                self.vram_lores_addr(addr, hscan)
-            };
-
             // It's important we always read from the bus here even if not in display region
             // because software can take advantage of the floating bus to perform vapor locking:
             //
             // http://www.deater.net/weave/vmwprod/megademo/vapor_lock.html
-            bus.start_read(addr);
-        } else if !self.in_hbl(hscan) && !self.in_vbl(vscan) {
-            let data = bus.data();
-
-            if self.txt_mode || (!hires_time && self.mixed_mode) {
-                self.latch_char_byte(data);
-            } else if self.hires_mode {
-                self.frame.latch_next(FrameByte::Hires(data));
-            } else {
-                self.latch_lores_byte(data);
+            bus.start_read(self.read_addr(cycle));
+        } else {
+            match self.scan_mode(cycle) {
+                ScanMode::Blank => (),
+                ScanMode::Text => self.latch_char_byte(bus.data()),
+                ScanMode::Hires => self.frame.latch_next(FrameByte::Hires(bus.data())),
+                ScanMode::Lores => self.latch_lores_byte(bus.data()),
             }
         }
 
@@ -169,16 +266,16 @@ impl Video {
     pub(crate) fn decode(&mut self, bus: &dyn Bus) {
         match bus.addr() {
             soft_switch::TXT_MODE => {
-                self.txt_mode = true;
-                self.hires_mode = false;
+                self.modes.txt = true;
+                self.modes.hires = false;
             }
-            soft_switch::GFX_MODE => self.txt_mode = false,
-            soft_switch::SINGLE_MODE => self.mixed_mode = false,
-            soft_switch::MIXED_MODE => self.mixed_mode = true,
-            soft_switch::PG1_MODE => self.use_pg2 = false,
-            soft_switch::PG2_MODE => self.use_pg2 = true,
-            soft_switch::LORES_MODE => self.hires_mode = false,
-            soft_switch::HIRES_MODE => self.hires_mode = true,
+            soft_switch::GFX_MODE => self.modes.txt = false,
+            soft_switch::SINGLE_MODE => self.modes.mixed = false,
+            soft_switch::MIXED_MODE => self.modes.mixed = true,
+            soft_switch::PG1_MODE => self.modes.pg2 = false,
+            soft_switch::PG2_MODE => self.modes.pg2 = true,
+            soft_switch::LORES_MODE => self.modes.hires = false,
+            soft_switch::HIRES_MODE => self.modes.hires = true,
             _ => {}
         }
     }
@@ -214,14 +311,14 @@ impl Video {
         let (va, vb, vc) = (vscan & 1, (vscan >> 1) & 1, (vscan >> 2) & 1);
 
         // Sather 5-7
-        let page = if self.use_pg2 { 0b10 } else { 0b01 };
+        let page = if self.modes.pg2 { 0b10 } else { 0b01 };
         (page << 13) | (vc << 12) | (vb << 11) | (va << 10) | addr
     }
 
     // This builds the upper 3 bits of the video RAM byte we are about to address in lores/text mode
     fn vram_lores_addr(&self, addr: u16, hscan: u16) -> u16 {
         // Sather 5-7
-        let page = if self.use_pg2 { 0b10 } else { 0b01 };
+        let page = if self.modes.pg2 { 0b10 } else { 0b01 };
         ((self.in_hbl(hscan) as u16) << 12) | (page << 10) | addr
     }
 
@@ -274,7 +371,7 @@ impl Video {
         //
         // So, if we aren't explictly in text mode we treat text as hires so we still get color artifacts later.
         // This seems to be the most "typical" behavior
-        let byte = if self.txt_mode {
+        let byte = if self.modes.txt {
             FrameByte::Text(char_byte)
         } else {
             FrameByte::Hires(char_byte)

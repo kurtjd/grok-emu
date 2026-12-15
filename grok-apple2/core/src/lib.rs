@@ -2,18 +2,6 @@ pub mod io;
 pub mod memory;
 pub mod peripheral;
 
-macro_rules! vscan {
-    ($cycle:expr) => {
-        (($cycle) / video::HSCAN_MAX) % video::VSCAN_MAX
-    };
-}
-
-macro_rules! hscan {
-    ($cycle:expr) => {
-        ($cycle) % video::HSCAN_MAX
-    };
-}
-
 mod mem_map {
     pub const RAM: u16 = 0x0000;
 
@@ -59,7 +47,7 @@ use grok_6502::bus::{Bus, SimpleBus};
 use io::Io;
 use io::keyboard::Keyboard;
 use io::speaker::Speaker;
-use io::video::{self, CHAR_ROM_SIZE, Video};
+use io::video::{CHAR_ROM_SIZE, Video};
 use memory::{ROM_SIZE, Ram, Rom};
 use peripheral::{Peripheral, PeripheralHandle, Peripherals};
 
@@ -181,6 +169,11 @@ impl<'a> Apple2<'a> {
         &mut self.rom
     }
 
+    /// Returns a reference to the [`Video`] generator of the Apple II.
+    pub fn video(&self) -> &Video {
+        &self.io.video
+    }
+
     /// Returns the cycle of the current frame.
     pub fn frame_cycle(&self) -> u16 {
         self.cycle
@@ -196,13 +189,9 @@ impl<'a> Apple2<'a> {
         //
         // So: Tick the video twice, then tick cpu twice and handle all other updates there.
         // It is safe to call `decode` here because video will only put RAM addresses on the bus.
-        self.io
-            .video
-            .tick(vscan!(self.cycle), hscan!(self.cycle), &mut self.bus);
+        self.io.video.tick(self.cycle, &mut self.bus);
         self.decode();
-        self.io
-            .video
-            .tick(vscan!(self.cycle), hscan!(self.cycle), &mut self.bus);
+        self.io.video.tick(self.cycle, &mut self.bus);
 
         // Tick the CPU one clock phase so it can announce address on the bus
         self.cpu.tick(&mut self.bus);
