@@ -33,7 +33,7 @@ pub struct Cli {
         long,
         value_name = "PTY|PATH",
         value_parser = clap::builder::NonEmptyStringValueParser::new(),
-        help = "Serial source for SSC cards: 'pty' or an existing device path; required with --slot NUMBER=ssc"
+        help = "Serial source for SSC cards: an existing port (e.g. COM3 on Windows), or 'pty' (Unix only); required with --slot NUMBER=ssc"
     )]
     serial_port: Option<String>,
 }
@@ -60,11 +60,20 @@ impl Cli {
         let mut serial = SerialConfig::default();
         match (&self.serial_port, slots.contains(&Some(CardKind::Serial))) {
             (Some(port), true) => {
-                serial.source = if port == "pty" {
-                    SerialPortSource::Pty
-                } else {
-                    serial.path_input = port.clone();
-                    SerialPortSource::Path(port.clone())
+                serial.source = match port.as_str() {
+                    #[cfg(unix)]
+                    "pty" => SerialPortSource::Pty,
+                    #[cfg(not(unix))]
+                    "pty" => {
+                        return Err(Self::command().error(
+                            ErrorKind::InvalidValue,
+                            "PTY serial ports are only supported on Unix; use an existing port such as COM3 on Windows",
+                        ));
+                    }
+                    _ => {
+                        serial.path_input = port.clone();
+                        SerialPortSource::Path(port.clone())
+                    }
                 };
             }
             (None, true) => {
@@ -302,8 +311,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_ssc_accepts_pty_and_device_paths_and_populates_menu_settings() {
-        for port in ["pty", "/dev/ttyUSB0"] {
+    fn cli_ssc_accepts_device_paths_and_populates_menu_settings() {
+        for port in ["/dev/ttyUSB0", "COM3"] {
             let args =
                 Cli::try_parse_from(["grok-apple2", "--slot", "6=ssc", "--serial-port", port])
                     .unwrap();
@@ -312,14 +321,29 @@ mod tests {
             expected[0] = Some(CardKind::LanguageCard);
             expected[6] = Some(CardKind::Serial);
             assert_eq!(slots, expected);
-            if port == "pty" {
-                assert!(matches!(serial.source, SerialPortSource::Pty));
-                assert!(serial.path_input.is_empty());
-            } else {
-                assert!(matches!(serial.source, SerialPortSource::Path(ref path) if path == port));
-                assert_eq!(serial.path_input, port);
-            }
+            assert!(matches!(serial.source, SerialPortSource::Path(ref path) if path == port));
+            assert_eq!(serial.path_input, port);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_ssc_accepts_pty_on_unix() {
+        let args = Cli::try_parse_from(["grok-apple2", "--slot", "2=ssc", "--serial-port", "pty"])
+            .unwrap();
+        let (_, serial) = args.peripherals().unwrap();
+        assert!(matches!(serial.source, SerialPortSource::Pty));
+        assert!(serial.path_input.is_empty());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn cli_ssc_rejects_pty_on_non_unix_platforms() {
+        let args = Cli::try_parse_from(["grok-apple2", "--slot", "2=ssc", "--serial-port", "pty"])
+            .unwrap();
+        let error = args.peripherals().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+        assert!(error.to_string().contains("only supported on Unix"));
     }
 
     #[test]

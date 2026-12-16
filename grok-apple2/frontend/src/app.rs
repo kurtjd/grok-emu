@@ -95,7 +95,7 @@ impl App {
         if let Some(binary) = binary {
             binary.load_and_reset(&mut apple2)?;
         }
-        let (audio, audio_stream, audio_muted, speed) = audio::init_audio();
+        let (audio, audio_stream, audio_muted, speed) = audio::init_audio()?;
 
         Ok(App {
             apple2,
@@ -508,6 +508,7 @@ fn build_card(kind: CardKind, serial: &SerialConfig) -> Box<dyn Peripheral> {
 /// requested host-side port and applying the DIP switch settings.
 fn build_serial(serial: &SerialConfig) -> Box<dyn Peripheral> {
     let port = match &serial.source {
+        #[cfg(unix)]
         SerialPortSource::Pty => StdSerialPort::pty(),
         SerialPortSource::Path(path) => StdSerialPort::open(path),
     };
@@ -660,5 +661,44 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_startup_and_rebuild_fit_configured_windows_stack() {
+        std::thread::Builder::new()
+            .stack_size(
+                env!("GROK_APPLE2_WINDOWS_STACK_SIZE")
+                    .parse()
+                    .expect("frontend stack size must be a byte count"),
+            )
+            .spawn(|| {
+                let mut slots = [None; 8];
+                slots[0] = Some(CardKind::LanguageCard);
+                slots[6] = Some(CardKind::DiskController);
+                let serial = SerialConfig::default();
+                let disk_images = std::array::from_fn(|_| None);
+
+                let mut apple2 = build_machine(&slots, &serial, &disk_images);
+                while !apple2.step_cycle() {}
+                apple2.ram_mut()[0x1000] = 0xaa;
+
+                apple2 = build_machine(&slots, &serial, &disk_images);
+                assert_eq!(apple2.ram()[0x1000], 0);
+                assert!(apple2.peripheral_mut::<language::LanguageCard>(0).is_some());
+                assert!(apple2.peripheral_mut::<disk::ControllerCard>(6).is_some());
+                while !apple2.step_cycle() {}
+                assert_eq!(
+                    apple2.render_frame().video.len(),
+                    (settings::DISP_WIDTH * settings::DISP_HEIGHT) as usize
+                );
+            })
+            .expect("failed to start a thread with the configured Windows stack size")
+            .join()
+            .expect("machine initialization or rebuild failed");
     }
 }

@@ -82,59 +82,84 @@ impl FrameAudioCursor {
     }
 }
 
+struct SampleRateConverter {
+    source_rate: u64,
+    output_rate: u64,
+    phase: u64,
+    last_sample: f32,
+}
+
+impl SampleRateConverter {
+    fn new(source_rate: u32, output_rate: u32) -> Self {
+        Self {
+            source_rate: u64::from(source_rate),
+            output_rate: u64::from(output_rate),
+            phase: u64::from(output_rate),
+            last_sample: 0.0,
+        }
+    }
+
+    fn next_sample(&mut self, input: &mut VecDeque<f32>) -> f32 {
+        // Hold source levels on the device clock, retaining fractional phase across callbacks.
+        while self.phase >= self.output_rate {
+            self.last_sample = input.pop_front().unwrap_or(self.last_sample);
+            self.phase -= self.output_rate;
+        }
+        self.phase += self.source_rate;
+        self.last_sample
+    }
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     ring: Arc<Mutex<VecDeque<f32>>>,
     muted: Arc<AtomicBool>,
-) -> cpal::Stream
+) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels as usize;
-    // DC-blocker state (x[n-1], y[n-1]) and the last popped sample, held across
-    // callbacks. `last_popped` conceals a momentary ring underrun by repeating
-    // the current level instead of snapping to 0.0 (which would click).
+    let mut samples = SampleRateConverter::new(settings::SAMPLE_RATE, config.sample_rate.0);
+    let dc_block_r = DC_BLOCK_R.powf(settings::SAMPLE_RATE as f32 / config.sample_rate.0 as f32);
+    // Keep the DC-blocker state across callbacks and its cutoff stable across device rates.
     let mut last_in = 0.0f32;
     let mut last_out = 0.0f32;
-    let mut last_popped = 0.0f32;
-    device
-        .build_output_stream(
-            config,
-            move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let mut ring = ring.lock().unwrap();
-                let muted = muted.load(Ordering::Relaxed);
-                for frame in out.chunks_mut(channels) {
-                    // Drain the ring even when muted so it stays in sync with the
-                    // emulator. On underrun, hold the last level rather than
-                    // jumping to 0.0.
-                    let x = ring.pop_front().unwrap_or(last_popped);
-                    last_popped = x;
+    device.build_output_stream(
+        config,
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let mut ring = ring.lock().unwrap();
+            let muted = muted.load(Ordering::Relaxed);
+            for frame in out.chunks_mut(channels) {
+                // Drain the ring even when muted so it stays in sync with the
+                // emulator. On underrun, hold the last level rather than
+                // jumping to 0.0.
+                let x = samples.next_sample(&mut ring);
 
-                    // One-pole high-pass (DC blocker): y = x - x_prev + R*y_prev.
-                    // Removes the constant DC offset the beeper leaves during
-                    // silence so it decays to zero instead of clicking.
-                    let y = x - last_in + DC_BLOCK_R * last_out;
-                    last_in = x;
-                    last_out = y;
+                // One-pole high-pass (DC blocker): y = x - x_prev + R*y_prev.
+                // Removes the constant DC offset the beeper leaves during
+                // silence so it decays to zero instead of clicking.
+                let y = x - last_in + dc_block_r * last_out;
+                last_in = x;
+                last_out = y;
 
-                    let sample = T::from_sample(if muted { 0.0 } else { y });
-                    frame.fill(sample);
-                }
-            },
-            |err| eprintln!("audio stream error: {err}"),
-            None,
-        )
-        .expect("failed to build audio output stream")
+                let sample = T::from_sample(if muted { 0.0 } else { y });
+                frame.fill(sample);
+            }
+        },
+        |err| eprintln!("audio stream error: {err}"),
+        None,
+    )
 }
 
 /// Open the default output device and start streaming from the returned
-/// `CpalAudio` sink. The `cpal::Stream` must be kept alive to keep playing. The
-/// returned `Arc<AtomicBool>` mutes the output when set; it lives in the output
+/// `CpalAudio` sink. The `cpal::Stream` must be kept alive to keep playing.
+/// The device's default format is used, resampling core-rate samples in the callback.
+/// The returned `Arc<AtomicBool>` mutes the output when set; it lives in the output
 /// stream (built once) so muting persists across emulator power cycles. The
 /// returned `Arc<AtomicU32>` is the emulation speed factor (1 = normal); it lives
 /// in the sink, so a power cycle must reattach it to the rebuilt `CpalAudio`.
-pub fn init_audio() -> (CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>) {
+pub fn init_audio() -> Result<(CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>), String> {
     let ring = Arc::new(Mutex::new(VecDeque::new()));
     let muted = Arc::new(AtomicBool::new(false));
     let speed = Arc::new(AtomicU32::new(1));
@@ -142,36 +167,63 @@ pub fn init_audio() -> (CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>
     let host = cpal::default_host();
     let device = host
         .default_output_device()
-        .expect("no output audio device available");
+        .ok_or_else(|| "No output audio device available".to_owned())?;
 
     let default_cfg = device
         .default_output_config()
-        .expect("no default output audio config");
-
-    // Request the core's native sample rate. The device's default channel count
-    // is kept so we don't fight the backend over channel layout.
-    let config = cpal::StreamConfig {
-        channels: default_cfg.channels(),
-        sample_rate: cpal::SampleRate(settings::SAMPLE_RATE),
-        buffer_size: cpal::BufferSize::Default,
-    };
+        .map_err(|error| format!("Failed to query default output audio configuration: {error}"))?;
+    let config = default_cfg.config();
 
     let stream = match default_cfg.sample_format() {
-        cpal::SampleFormat::F32 => {
-            build_stream::<f32>(&device, &config, ring.clone(), muted.clone())
-        }
-
+        cpal::SampleFormat::I8 => build_stream::<i8>(&device, &config, ring.clone(), muted.clone()),
         cpal::SampleFormat::I16 => {
             build_stream::<i16>(&device, &config, ring.clone(), muted.clone())
         }
+        cpal::SampleFormat::I24 => {
+            build_stream::<cpal::I24>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::I32 => {
+            build_stream::<i32>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::I64 => {
+            build_stream::<i64>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::U8 => build_stream::<u8>(&device, &config, ring.clone(), muted.clone()),
         cpal::SampleFormat::U16 => {
             build_stream::<u16>(&device, &config, ring.clone(), muted.clone())
         }
-        other => panic!("unsupported audio sample format: {other:?}"),
-    };
-    stream.play().expect("failed to start audio stream");
+        cpal::SampleFormat::U32 => {
+            build_stream::<u32>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::U64 => {
+            build_stream::<u64>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::F32 => {
+            build_stream::<f32>(&device, &config, ring.clone(), muted.clone())
+        }
+        cpal::SampleFormat::F64 => {
+            build_stream::<f64>(&device, &config, ring.clone(), muted.clone())
+        }
+        other => return Err(format!("Unsupported audio sample format: {other:?}")),
+    }
+    .map_err(|error| {
+        format!(
+            "Failed to build audio output stream at {} Hz ({:?}): {error}",
+            config.sample_rate.0,
+            default_cfg.sample_format()
+        )
+    })?;
+    stream
+        .play()
+        .map_err(|error| format!("Failed to start audio output stream: {error}"))?;
+    println!(
+        "Audio output: {} Hz, {} channels, {:?}",
+        config.sample_rate.0,
+        config.channels,
+        default_cfg.sample_format()
+    );
 
-    (
+    Ok((
         CpalAudio {
             ring,
             speed: speed.clone(),
@@ -179,12 +231,60 @@ pub fn init_audio() -> (CpalAudio, cpal::Stream, Arc<AtomicBool>, Arc<AtomicU32>
         stream,
         muted,
         speed,
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_rate_output_preserves_samples_and_holds_during_underruns() {
+        let mut samples = SampleRateConverter::new(44_100, 44_100);
+        let mut input = VecDeque::new();
+        assert_eq!(samples.next_sample(&mut input), 0.0);
+        input.extend([0.25, -0.5, 0.5]);
+        let output: Vec<_> = (0..3).map(|_| samples.next_sample(&mut input)).collect();
+        assert_eq!(output, [0.25, -0.5, 0.5]);
+        assert!(input.is_empty());
+        assert_eq!(samples.next_sample(&mut input), 0.5);
+        input.push_back(-0.25);
+        assert_eq!(samples.next_sample(&mut input), -0.25);
+    }
+
+    #[test]
+    fn device_rate_conversion_preserves_timing_across_callback_boundaries() {
+        for output_rate in [48_000, 96_000, 22_050] {
+            let mut samples = SampleRateConverter::new(settings::SAMPLE_RATE, output_rate);
+            let mut input: VecDeque<_> = (0..settings::SAMPLE_RATE * 2)
+                .map(|index| index as f32)
+                .collect();
+            let mut output_frame = 0u32;
+            for frames in [137, output_rate - 137] {
+                for _ in 0..frames {
+                    let expected = (u64::from(output_frame) * u64::from(settings::SAMPLE_RATE)
+                        / u64::from(output_rate)) as f32;
+                    assert_eq!(
+                        samples.next_sample(&mut input),
+                        expected,
+                        "{output_rate} Hz, output frame {output_frame}"
+                    );
+                    output_frame += 1;
+                }
+            }
+            assert_eq!(
+                samples.next_sample(&mut input),
+                settings::SAMPLE_RATE as f32
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an actual default audio output device"]
+    fn default_output_device_accepts_frontend_stream() {
+        let (_audio, _stream, _muted, _speed) = init_audio().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 
     #[test]
     fn manual_steps_discard_earlier_samples_without_replaying_them_on_frame_completion() {

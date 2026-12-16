@@ -1,14 +1,16 @@
 use grok_apple2_core::peripheral::serial;
-use serialport::{SerialPort, TTYPort};
-use std::io::{Read, Write};
+use serialport::SerialPort;
+#[cfg(unix)]
+use serialport::TTYPort;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
 
-// TODO: Make this more flexible by also allowing user to pass in existing port etc
-pub struct StdSerialPort(TTYPort);
+pub struct StdSerialPort(Box<dyn SerialPort>);
 impl StdSerialPort {
     /// Create a virtual serial port backed by a fresh PTY pair, sudo-linking it
     /// to a stable `/dev/ttyUSB9` path so tools like ADTPro can find it.
+    #[cfg(unix)]
     pub fn pty() -> Self {
         const VIRTUAL_PORT_LINK: &str = "/dev/ttyUSB9";
 
@@ -39,24 +41,33 @@ impl StdSerialPort {
             }
         }
 
-        Self(master)
+        Self(Box::new(master))
     }
 
-    /// Open an existing serial device at `path` (e.g. `/dev/ttyUSB0`). Falls back
-    /// to a virtual PTY (with a warning) if the device can't be opened, so the
-    /// card always ends up with a usable port.
+    /// Open an existing serial device at `path` (e.g. `/dev/ttyUSB0` or `COM3`).
+    /// On Unix, fall back to a virtual PTY (with a warning) if opening fails.
+    /// On other platforms, report the failure without attempting a PTY fallback.
     pub fn open(path: &str) -> Self {
         match serialport::new(path, 9600)
             .timeout(Duration::from_millis(0))
-            .open_native()
+            .open()
         {
             Ok(port) => {
                 println!("Super Serial Card connected to {path}");
                 Self(port)
             }
             Err(e) => {
-                eprintln!("Failed to open serial port {path}: {e}; falling back to virtual PTY");
-                Self::pty()
+                #[cfg(unix)]
+                {
+                    eprintln!(
+                        "Failed to open serial port {path}: {e}; falling back to virtual PTY"
+                    );
+                    Self::pty()
+                }
+                #[cfg(not(unix))]
+                {
+                    panic!("Failed to open serial port {path}: {e}");
+                }
             }
         }
     }
