@@ -33,9 +33,10 @@ impl CardKind {
 /// user at the moment the card is inserted.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SerialPortSource {
-    /// Spin up a virtual PTY pair.
+    /// Spin up a virtual PTY pair (Unix only).
+    #[cfg(unix)]
     Pty,
-    /// Open an existing serial device at the given path (e.g. `/dev/ttyUSB0`).
+    /// Open an existing serial device (e.g. `/dev/ttyUSB0` or `COM3`).
     Path(String),
 }
 
@@ -60,7 +61,10 @@ impl Default for SerialConfig {
         // placeholder; the real port is always chosen explicitly when the card
         // is inserted, so this value is never used to build a port on its own.
         SerialConfig {
+            #[cfg(unix)]
             source: SerialPortSource::Pty,
+            #[cfg(not(unix))]
+            source: SerialPortSource::Path(String::new()),
             path_input: String::new(),
             sw1: 0b1111001,
             sw2: 0b0011011,
@@ -370,7 +374,7 @@ fn debugger_button(ui: &mut egui::Ui, open: bool, paused: bool) -> egui::Respons
 /// Render the port-choice submenu shown when inserting a Super Serial Card.
 ///
 /// The card isn't inserted until the user picks a port here: choosing "Virtual
-/// (PTY)" or committing a device path sets `serial.source` and fires
+/// (PTY)" (Unix only) or committing a device path sets `serial.source` and fires
 /// [`UiAction::InsertCard`]. DIP switches keep their configured defaults and can
 /// be tweaked afterwards from the active card's menu.
 fn serial_insert_menu(
@@ -379,21 +383,28 @@ fn serial_insert_menu(
     serial: &mut SerialConfig,
     action: &mut Option<UiAction>,
 ) {
-    if ui.button("Virtual (PTY)").clicked() {
-        serial.source = SerialPortSource::Pty;
-        *action = Some(UiAction::InsertCard {
-            slot,
-            kind: CardKind::Serial,
-        });
-        ui.close();
+    #[cfg(unix)]
+    {
+        if ui.button("Virtual (PTY)").clicked() {
+            serial.source = SerialPortSource::Pty;
+            *action = Some(UiAction::InsertCard {
+                slot,
+                kind: CardKind::Serial,
+            });
+            ui.close();
+        }
+        ui.separator();
     }
 
-    ui.separator();
     ui.label("Existing path:");
     ui.horizontal(|ui| {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut serial.path_input)
-                .hint_text("/dev/ttyUSB0")
+                .hint_text(if cfg!(windows) {
+                    "COM3"
+                } else {
+                    "/dev/ttyUSB0"
+                })
                 .desired_width(140.0),
         );
         let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -424,10 +435,13 @@ fn serial_config_menu(
     ui.menu_button("Port", |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
-        let is_pty = matches!(serial.source, SerialPortSource::Pty);
-        if ui.radio(is_pty, "Virtual (PTY)").clicked() && !is_pty {
-            serial.source = SerialPortSource::Pty;
-            *action = Some(UiAction::ReconfigureSerial { slot });
+        #[cfg(unix)]
+        {
+            let is_pty = matches!(serial.source, SerialPortSource::Pty);
+            if ui.radio(is_pty, "Virtual (PTY)").clicked() && !is_pty {
+                serial.source = SerialPortSource::Pty;
+                *action = Some(UiAction::ReconfigureSerial { slot });
+            }
         }
 
         let is_path = matches!(serial.source, SerialPortSource::Path(_));
@@ -440,7 +454,11 @@ fn serial_config_menu(
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut serial.path_input)
-                    .hint_text("/dev/ttyUSB0")
+                    .hint_text(if cfg!(windows) {
+                        "COM3"
+                    } else {
+                        "/dev/ttyUSB0"
+                    })
                     .desired_width(140.0),
             );
             let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
