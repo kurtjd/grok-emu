@@ -5,12 +5,15 @@ use crate::debug_ui::DebugUi;
 use crate::debugger::{DebugCommand, DebugController, ExecutionState, StepKind, StopReason};
 use crate::gui::{self, CardKind, ScreenAspect, SerialConfig, SerialPortSource, UiAction};
 use crate::input;
+use crate::remote::{self, FirmwareRole, InputQueue, PeripheralKind, Request};
 use crate::serial::StdSerialPort;
 use crate::video::Display;
 use eframe::egui;
 use grok_apple2_core::peripheral::serial::SuperSerial;
 use grok_apple2_core::peripheral::{Peripheral, disk, language};
 use grok_apple2_core::{Apple2, settings};
+use grok_dbg::{Command, CommandResult, DebugError as RemoteError, Reply};
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,6 +24,45 @@ const FW_ROM: [u8; 0x3000] = *include_bytes!("../roms/apple2_plus.rom");
 const CHAR_ROM: [u8; 0x800] = *include_bytes!("../roms/char_set.rom");
 const DISK2_ROM: [u8; 0x100] = *include_bytes!("../roms/disk2.rom");
 const SSC_ROM: [u8; 0x800] = *include_bytes!("../roms/ssc.rom");
+
+#[derive(Clone)]
+struct Firmware {
+    system: [u8; 0x3000],
+    character: [u8; 0x800],
+    disk2: [u8; 0x100],
+    ssc: [u8; 0x800],
+}
+
+impl Default for Firmware {
+    fn default() -> Self {
+        Self {
+            system: FW_ROM,
+            character: CHAR_ROM,
+            disk2: DISK2_ROM,
+            ssc: SSC_ROM,
+        }
+    }
+}
+
+impl Firmware {
+    fn replace(&mut self, args: remote::FirmwareLoad) -> Result<(), RemoteError> {
+        let target: &mut [u8] = match args.role {
+            FirmwareRole::System => &mut self.system,
+            FirmwareRole::Character => &mut self.character,
+            FirmwareRole::Disk2 => &mut self.disk2,
+            FirmwareRole::Ssc => &mut self.ssc,
+        };
+        let bytes = remote::decode_data(&args.data_base64, target.len())?;
+        if bytes.len() != target.len() {
+            return Err(RemoteError::invalid(format!(
+                "Firmware requires exactly {} bytes",
+                target.len()
+            )));
+        }
+        target.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
 
 const FRAME_RATE: u64 = 60;
 const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FRAME_RATE);
@@ -38,8 +80,13 @@ const FS_TOAST_HOLD: f32 = 2.5;
 const FS_TOAST_FADE: f32 = 0.6;
 
 pub struct App {
-    apple2: Machine,
+    apple2: Box<Machine>,
     debugger: DebugController,
+    firmware: Firmware,
+    generation: u64,
+    remote_server: Option<grok_dbg::Server>,
+    remote_host: Option<grok_dbg::Host>,
+    remote_input: InputQueue,
     debug_ui: DebugUi,
     display: Display,
     next_frame: Instant,
@@ -86,20 +133,45 @@ impl App {
         binary: Option<StartupBinary>,
         slots: [Option<CardKind>; 8],
         serial: SerialConfig,
+        debug: Option<grok_dbg::ServerConfig>,
     ) -> Result<Self, String> {
         // Disks are inserted at runtime through the Slots menu.
         let disk_names: [Option<String>; 8] = std::array::from_fn(|_| None);
         let disk_images: [Option<StoredDisk>; 8] = std::array::from_fn(|_| None);
 
-        let mut apple2 = build_machine(&slots, &serial, &disk_images);
+        let firmware = Firmware::default();
+        let mut apple2 = build_machine(&firmware, &slots, &disk_images, |kind| {
+            Ok(build_card(kind, &serial, &firmware))
+        })?;
         if let Some(binary) = binary {
             binary.load_and_reset(&mut apple2)?;
         }
+        let (remote_server, remote_host) = if let Some(config) = debug {
+            let ctx = cc.egui_ctx.clone();
+            let (client, host) =
+                grok_dbg::bridge(remote::commands(), move || ctx.request_repaint());
+            let server =
+                grok_dbg::Server::start(config, client).map_err(|error| error.to_string())?;
+            if let Some(address) = server.socket {
+                eprintln!("Debug socket listening on {address}");
+            }
+            if let Some(address) = server.mcp {
+                eprintln!("MCP endpoint listening on http://{address}/mcp");
+            }
+            (Some(server), Some(host))
+        } else {
+            (None, None)
+        };
         let (audio, audio_stream, audio_muted, speed) = audio::init_audio()?;
 
         Ok(App {
             apple2,
             debugger: DebugController::default(),
+            firmware,
+            generation: 0,
+            remote_server,
+            remote_host,
+            remote_input: InputQueue::default(),
             debug_ui: DebugUi::default(),
             display: Display::new(&cc.egui_ctx),
             next_frame: Instant::now(),
@@ -125,7 +197,17 @@ impl App {
     /// re-inserted (the floppy stays in the drive across a power cycle); the
     /// audio sink lives in the app, so it keeps playing without being touched.
     fn power_cycle(&mut self) {
-        self.apple2 = build_machine(&self.slots, &self.serial, &self.disk_images);
+        let machine = build_machine(&self.firmware, &self.slots, &self.disk_images, |kind| {
+            Ok(build_card(kind, &self.serial, &self.firmware))
+        })
+        .expect("Local card builder is infallible");
+        self.replace_machine(machine);
+    }
+
+    fn replace_machine(&mut self, machine: Box<Machine>) {
+        self.apple2 = machine;
+        self.generation += 1;
+        self.remote_input.clear();
         self.debugger.power_cycled();
         self.audio.clear();
         self.audio_cursor = FrameAudioCursor::default();
@@ -134,22 +216,9 @@ impl App {
     }
 
     fn debug_command(&mut self, command: DebugCommand, ctx: &egui::Context) {
-        match self.debugger.command(&mut self.apple2, command) {
+        match self.apply_debug_command(command, ctx) {
             Ok(()) => {
                 self.debug_ui.command_error = None;
-                if matches!(
-                    command,
-                    DebugCommand::Pause
-                        | DebugCommand::Resume
-                        | DebugCommand::Reset
-                        | DebugCommand::Step(_)
-                ) {
-                    self.audio_cursor.discard_before(self.apple2.frame_cycle());
-                    if command != DebugCommand::Step(StepKind::Frame) {
-                        self.audio.clear();
-                    }
-                    self.next_frame = Instant::now();
-                }
                 if matches!(command, DebugCommand::Step(_)) {
                     self.debug_ui.open = true;
                 }
@@ -160,6 +229,267 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn apply_debug_command(
+        &mut self,
+        command: DebugCommand,
+        ctx: &egui::Context,
+    ) -> Result<(), crate::debugger::DebugError> {
+        self.debugger.command(&mut self.apple2, command)?;
+        if command == DebugCommand::Reset {
+            self.remote_input.clear();
+        }
+        if matches!(
+            command,
+            DebugCommand::Pause
+                | DebugCommand::Resume
+                | DebugCommand::Reset
+                | DebugCommand::Step(_)
+        ) {
+            self.audio_cursor.discard_before(self.apple2.frame_cycle());
+            if command != DebugCommand::Step(StepKind::Frame) {
+                self.audio.clear();
+            }
+            self.next_frame = Instant::now();
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn remote_commands(&mut self, ctx: &egui::Context) {
+        let Some(mut host) = self.remote_host.take() else {
+            return;
+        };
+        let mut processed = 0;
+        while processed < 8 {
+            let Some(request) = host.try_recv() else {
+                break;
+            };
+            request.dispatch(|command| self.remote_command(command, ctx));
+            processed += 1;
+        }
+        self.remote_host = Some(host);
+        if processed == 8 {
+            ctx.request_repaint();
+        }
+    }
+
+    fn remote_command(&mut self, command: Command, ctx: &egui::Context) -> CommandResult {
+        if self.binary_dialog.is_some() {
+            return Err(RemoteError::new(
+                "busy",
+                "Close the frontend's binary-loading dialog first",
+            ));
+        }
+        let request = Request::parse(command)?;
+        let mut reply = if let Some(command) = request.debug_command() {
+            self.apply_debug_command(command, ctx)
+                .map_err(remote::debug_error)?;
+            let mut reply = remote::status(&self.apple2, &self.debugger, &self.remote_input);
+            if matches!(command, DebugCommand::Step(_)) {
+                reply.data["accepted"] = json!(true);
+            }
+            reply
+        } else {
+            match request {
+                Request::MachineDescribe(_) => self.machine_info(),
+                Request::MachinePowerCycle(_) => {
+                    self.remote_power_cycle(self.firmware.clone())?;
+                    remote::status(&self.apple2, &self.debugger, &self.remote_input)
+                }
+                Request::FirmwareLoad(args) => {
+                    remote::require_pause(&self.debugger)?;
+                    let mut firmware = self.firmware.clone();
+                    firmware.replace(args)?;
+                    self.remote_power_cycle(firmware)?;
+                    self.machine_info()
+                }
+                Request::PeripheralList(_) => {
+                    Reply::json(json!({"slots": self.peripheral_slots()}))
+                }
+                Request::PeripheralInsert(args) => {
+                    remote::require_pause(&self.debugger)?;
+                    let slot = usize::from(args.slot);
+                    if slot >= self.slots.len() {
+                        return Err(RemoteError::invalid("Slot must be between 0 and 7"));
+                    }
+                    if args.serial.is_some() && !matches!(args.kind, PeripheralKind::Ssc) {
+                        return Err(RemoteError::invalid("Serial settings require an SSC card"));
+                    }
+                    let kind = match args.kind {
+                        PeripheralKind::Language => CardKind::LanguageCard,
+                        PeripheralKind::Disk2 => CardKind::DiskController,
+                        PeripheralKind::Ssc => CardKind::Serial,
+                    };
+                    let mut serial = self.serial.clone();
+                    if kind == CardKind::Serial {
+                        if let Some(settings) = args.serial {
+                            if settings.sw1 > 0x7f || settings.sw2 > 0x1f {
+                                return Err(RemoteError::invalid(
+                                    "SSC switch masks: sw1=0..127, sw2=0..31",
+                                ));
+                            }
+                            serial.sw1 = settings.sw1;
+                            serial.sw2 = settings.sw2;
+                        }
+                        #[cfg(unix)]
+                        {
+                            serial.source = SerialPortSource::Pty;
+                        }
+                        #[cfg(not(unix))]
+                        return Err(RemoteError::invalid(
+                            "Remote SSC insertion is only supported on Unix",
+                        ));
+                    }
+                    let card = try_build_card(kind, &serial, &self.firmware)
+                        .map_err(|error| RemoteError::new("peripheral_failed", error))?;
+                    self.insert_card(slot, kind, card);
+                    if kind == CardKind::Serial {
+                        self.serial = serial;
+                    }
+                    self.machine_info()
+                }
+                Request::PeripheralRemove(args) => {
+                    remote::require_pause(&self.debugger)?;
+                    let slot = usize::from(args.slot);
+                    if slot >= self.slots.len() {
+                        return Err(RemoteError::invalid("Slot must be between 0 and 7"));
+                    }
+                    self.remove_card(slot);
+                    self.machine_info()
+                }
+                Request::MediaInsert(args) => {
+                    remote::require_pause(&self.debugger)?;
+                    let slot = usize::from(args.slot);
+                    if slot >= self.slots.len()
+                        || self.slots[slot] != Some(CardKind::DiskController)
+                    {
+                        return Err(RemoteError::invalid(
+                            "Select a slot containing a Disk II controller",
+                        ));
+                    }
+                    if args.name.is_empty() || args.name.len() > 256 {
+                        return Err(RemoteError::invalid("Media name must contain 1-256 bytes"));
+                    }
+                    let bytes = remote::decode_data(&args.data_base64, 143360)?;
+                    if bytes.len() != 143360 {
+                        return Err(RemoteError::invalid(
+                            "DSK/PO images must contain exactly 143360 bytes",
+                        ));
+                    }
+                    let format = match args.format {
+                        remote::MediaFormat::Dsk => DiskFormat::Dsk,
+                        remote::MediaFormat::Po => DiskFormat::Po,
+                    };
+                    self.insert_disk(
+                        slot,
+                        StoredDisk {
+                            format,
+                            data: bytes,
+                        },
+                        Some(args.name),
+                    )
+                    .map_err(|error| RemoteError::new("media_failed", error))?;
+                    self.machine_info()
+                }
+                request => remote::execute(
+                    request,
+                    &mut self.apple2,
+                    &mut self.debugger,
+                    &mut self.remote_input,
+                )?,
+            }
+        };
+        reply.data["generation"] = json!(self.generation);
+        ctx.request_repaint();
+        Ok(reply)
+    }
+
+    fn remote_power_cycle(&mut self, firmware: Firmware) -> Result<(), RemoteError> {
+        let machine = build_machine(&firmware, &self.slots, &self.disk_images, |kind| {
+            try_build_card(kind, &self.serial, &firmware)
+        })
+        .map_err(|error| RemoteError::new("power_cycle_failed", error))?;
+        self.firmware = firmware;
+        self.replace_machine(machine);
+        Ok(())
+    }
+
+    fn peripheral_slots(&self) -> Vec<serde_json::Value> {
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(slot, kind)| {
+                json!({
+                    "slot": slot,
+                    "kind": kind.map(|kind| match kind {
+                        CardKind::LanguageCard => "language",
+                        CardKind::DiskController => "disk2",
+                        CardKind::Serial => "ssc",
+                    }),
+                    "media": self.disk_names[slot],
+                })
+            })
+            .collect()
+    }
+
+    fn machine_info(&self) -> Reply {
+        Reply::json(json!({
+            "machine": "apple2_plus",
+            "cpu": {"id": "cpu.main", "architecture": "mos6502", "address_bits": 16,
+                "registers": ["pc", "s", "a", "x", "y", "p"],
+                "flags": ["n", "v", "e", "b", "d", "i", "z", "c"]},
+            "memory_spaces": [
+                {"id": "mapped", "start": 0, "end": 65535, "side_effect_free": true},
+                {"id": "ram", "start": 0, "end": 49151, "side_effect_free": true},
+                {"id": "rom", "start": 53248, "end": 65535, "side_effect_free": true}
+            ],
+            "slots": self.peripheral_slots(),
+            "serial_switches": {"sw1": self.serial.sw1, "sw2": self.serial.sw2},
+            "firmware": {"system": self.firmware.system.len(), "character": self.firmware.character.len(),
+                "disk2": self.firmware.disk2.len(), "ssc": self.firmware.ssc.len()},
+            "custom_character_rom": self.firmware.character != CHAR_ROM,
+            "display": {"width": settings::DISP_WIDTH, "height": settings::DISP_HEIGHT},
+            "capabilities": {
+                "step_units": ["cycle", "instruction", "scanline", "frame", "hbl", "vbl"],
+                "peripherals": ["language", "disk2", "ssc"],
+                "media_formats": ["dsk", "po"], "media_drive": 1, "media_eject": false,
+                "input": ["keyboard"], "screen_text": true, "screen_capture": "image/png",
+                "watchpoints": false, "save_states": false,
+                "remote_host_paths": false
+            }
+        }))
+    }
+
+    fn insert_card(&mut self, slot: usize, kind: CardKind, card: Box<dyn Peripheral>) {
+        self.apple2.insert_peripheral(card, slot);
+        self.slots[slot] = Some(kind);
+        self.disk_names[slot] = None;
+        self.disk_images[slot] = None;
+    }
+
+    fn remove_card(&mut self, slot: usize) {
+        self.apple2.remove_peripheral(slot);
+        self.slots[slot] = None;
+        self.disk_names[slot] = None;
+        self.disk_images[slot] = None;
+    }
+
+    fn insert_disk(
+        &mut self,
+        slot: usize,
+        disk: StoredDisk,
+        name: Option<String>,
+    ) -> Result<(), String> {
+        let card = self
+            .apple2
+            .peripheral_mut::<disk::ControllerCard>(slot)
+            .ok_or("Slot does not contain a Disk II controller")?;
+        insert_disk_bytes(card, &disk.data, disk.format);
+        self.disk_names[slot] = name;
+        self.disk_images[slot] = Some(disk);
+        Ok(())
     }
 
     fn toggle_pause(&mut self, ctx: &egui::Context) {
@@ -188,7 +518,13 @@ impl App {
         };
         for index in 0..frames {
             let mode = self.debugger.state();
-            let result = self.debugger.advance(&mut self.apple2);
+            let result = if self.remote_input.len() == 0 {
+                self.debugger.advance(&mut self.apple2)
+            } else {
+                self.debugger.advance_with(&mut self.apple2, |machine| {
+                    self.remote_input.deliver(machine)
+                })
+            };
             let play_audio = matches!(
                 mode,
                 ExecutionState::Running | ExecutionState::Stepping(StepKind::Frame)
@@ -310,7 +646,7 @@ impl App {
     /// the action the user triggered. Shared by the docked (windowed) toolbar and
     /// the floating fullscreen overlay.
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> Option<UiAction> {
-        gui::menu_bar(
+        let action = gui::menu_bar(
             ui,
             &self.slots,
             &self.disk_names,
@@ -323,7 +659,26 @@ impl App {
                 muted: self.audio_muted.load(Ordering::Relaxed),
                 fullscreen,
             },
-        )
+        );
+        if let Some(server) = &self.remote_server {
+            let running = server.is_running();
+            let stop = ui
+                .horizontal(|ui| {
+                    ui.label(if running {
+                        "Remote debug access enabled"
+                    } else {
+                        "Debug server stopped; see stderr"
+                    });
+                    ui.button("Stop debug server").clicked()
+                })
+                .inner;
+            if stop {
+                self.remote_server = None;
+                self.remote_host = None;
+                self.remote_input.clear();
+            }
+        }
+        action
     }
 
     /// Execute a toolbar action. `fullscreen` is the current window state, used to
@@ -343,36 +698,31 @@ impl App {
             }
             UiAction::Screenshot => self.save_screenshot(),
             UiAction::InsertCard { slot, kind } => {
-                self.apple2
-                    .insert_peripheral(build_card(kind, &self.serial), slot);
-                self.slots[slot] = Some(kind);
-                self.disk_names[slot] = None;
-                self.disk_images[slot] = None;
+                let card = build_card(kind, &self.serial, &self.firmware);
+                self.insert_card(slot, kind, card);
             }
             UiAction::ReconfigureSerial { slot } => {
                 // Config was already updated in place by the menu; tear down and
                 // rebuild the card so the change takes effect.
                 self.apple2.remove_peripheral(slot);
                 self.apple2
-                    .insert_peripheral(build_serial(&self.serial), slot);
+                    .insert_peripheral(build_serial(&self.serial, &self.firmware), slot);
             }
             UiAction::RemoveCard { slot } => {
-                self.apple2.remove_peripheral(slot);
-                self.slots[slot] = None;
-                self.disk_names[slot] = None;
-                self.disk_images[slot] = None;
+                self.remove_card(slot);
             }
             UiAction::LoadDisk { slot } => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Disk image", &["woz", "dsk", "po"])
                     .pick_file()
                     && let Some(disk) = read_disk(&path)
-                    && let Some(card) = self.apple2.peripheral_mut::<disk::ControllerCard>(slot)
                 {
-                    insert_disk_bytes(card, &disk.data, disk.format);
-                    self.disk_names[slot] =
-                        path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.disk_images[slot] = Some(disk);
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    if let Err(error) = self.insert_disk(slot, disk, name) {
+                        eprintln!("Unable to insert disk: {error}");
+                    }
                 }
             }
         }
@@ -472,14 +822,15 @@ struct StoredDisk {
 /// Build a fresh emulator from the current slot/serial/disk configuration. Used
 /// both at startup and on every power cycle.
 fn build_machine(
+    firmware: &Firmware,
     slots: &[Option<CardKind>; 8],
-    serial: &SerialConfig,
     disk_images: &[Option<StoredDisk>; 8],
-) -> Machine {
-    let mut apple2 = Apple2::new(FW_ROM, CHAR_ROM);
+    mut make_card: impl FnMut(CardKind) -> Result<Box<dyn Peripheral>, String>,
+) -> Result<Box<Machine>, String> {
+    let mut apple2 = Box::new(Apple2::new(firmware.system, firmware.character));
     for (slot, kind) in slots.iter().enumerate() {
         let Some(kind) = *kind else { continue };
-        apple2.insert_peripheral(build_card(kind, serial), slot);
+        apple2.insert_peripheral(make_card(kind)?, slot);
         // Re-insert any cached disk image into the freshly built controller.
         if let Some(image) = &disk_images[slot]
             && let Some(card) = apple2.peripheral_mut::<disk::ControllerCard>(slot)
@@ -488,17 +839,17 @@ fn build_machine(
         }
     }
     apple2.reset();
-    apple2
+    Ok(apple2)
 }
 
 /// Construct a fresh peripheral card of `kind`, running any real-world setup the
 /// card needs (e.g. the Super Serial Card spins up a PTY).
-fn build_card(kind: CardKind, serial: &SerialConfig) -> Box<dyn Peripheral> {
+fn build_card(kind: CardKind, serial: &SerialConfig, firmware: &Firmware) -> Box<dyn Peripheral> {
     match kind {
         CardKind::LanguageCard => Box::new(language::LanguageCard::new()),
-        CardKind::Serial => build_serial(serial),
+        CardKind::Serial => build_serial(serial, firmware),
         CardKind::DiskController => Box::new(disk::ControllerCard::new(
-            DISK2_ROM,
+            firmware.disk2,
             settings::CPU_CLK_SPEED as usize,
         )),
     }
@@ -506,13 +857,34 @@ fn build_card(kind: CardKind, serial: &SerialConfig) -> Box<dyn Peripheral> {
 
 /// Build a Super Serial Card from the user's current configuration, opening the
 /// requested host-side port and applying the DIP switch settings.
-fn build_serial(serial: &SerialConfig) -> Box<dyn Peripheral> {
+fn build_serial(serial: &SerialConfig, firmware: &Firmware) -> Box<dyn Peripheral> {
     let port = match &serial.source {
         #[cfg(unix)]
         SerialPortSource::Pty => StdSerialPort::pty(),
         SerialPortSource::Path(path) => StdSerialPort::open(path),
     };
-    Box::new(SuperSerial::new(port, SSC_ROM, serial.sw1, serial.sw2))
+    Box::new(SuperSerial::new(port, firmware.ssc, serial.sw1, serial.sw2))
+}
+
+fn try_build_card(
+    kind: CardKind,
+    serial: &SerialConfig,
+    firmware: &Firmware,
+) -> Result<Box<dyn Peripheral>, String> {
+    if kind != CardKind::Serial {
+        return Ok(build_card(kind, serial, firmware));
+    }
+    let port = match &serial.source {
+        #[cfg(unix)]
+        SerialPortSource::Pty => StdSerialPort::try_pty()?,
+        SerialPortSource::Path(path) => StdSerialPort::try_open(path)?,
+    };
+    Ok(Box::new(SuperSerial::new(
+        port,
+        firmware.ssc,
+        serial.sw1,
+        serial.sw2,
+    )))
 }
 
 /// Read a disk image from `path`, sniffing the format from the file extension.
@@ -561,7 +933,9 @@ impl eframe::App for App {
         } else if !fullscreen {
             self.fullscreen_entered_at = None;
         }
+
         self.was_fullscreen = fullscreen;
+        self.remote_commands(&ctx);
 
         // Host-side keyboard shortcuts (power cycle, pause, mute) can't be
         // handled inside `handle_input` since they touch the whole app, not just
@@ -667,6 +1041,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     #[test]
     fn machine_startup_and_rebuild_fit_configured_windows_stack() {
@@ -680,14 +1055,21 @@ mod tests {
                 let mut slots = [None; 8];
                 slots[0] = Some(CardKind::LanguageCard);
                 slots[6] = Some(CardKind::DiskController);
+                let firmware = Firmware::default();
                 let serial = SerialConfig::default();
                 let disk_images = std::array::from_fn(|_| None);
 
-                let mut apple2 = build_machine(&slots, &serial, &disk_images);
+                let mut apple2 = build_machine(&firmware, &slots, &disk_images, |kind| {
+                    Ok(build_card(kind, &serial, &firmware))
+                })
+                .expect("machine initialization failed");
                 while !apple2.step_cycle() {}
                 apple2.ram_mut()[0x1000] = 0xaa;
 
-                apple2 = build_machine(&slots, &serial, &disk_images);
+                apple2 = build_machine(&firmware, &slots, &disk_images, |kind| {
+                    Ok(build_card(kind, &serial, &firmware))
+                })
+                .expect("machine rebuild failed");
                 assert_eq!(apple2.ram()[0x1000], 0);
                 assert!(apple2.peripheral_mut::<language::LanguageCard>(0).is_some());
                 assert!(apple2.peripheral_mut::<disk::ControllerCard>(6).is_some());
@@ -700,5 +1082,51 @@ mod tests {
             .expect("failed to start a thread with the configured Windows stack size")
             .join()
             .expect("machine initialization or rebuild failed");
+    }
+
+    #[test]
+    fn configured_firmware_survives_rebuilds_and_invalid_replacements_are_atomic() {
+        let mut firmware = Firmware::default();
+        let original = firmware.system;
+        assert!(
+            firmware
+                .replace(remote::FirmwareLoad {
+                    role: FirmwareRole::System,
+                    data_base64: STANDARD.encode([1, 2, 3]),
+                })
+                .is_err()
+        );
+        assert_eq!(firmware.system, original);
+        let mut rom = vec![0xea; 0x3000];
+        rom[..2].copy_from_slice(&[0xa9, 0x42]);
+        rom[0x2ffc..0x2ffe].copy_from_slice(&[0, 0xd0]);
+        firmware
+            .replace(remote::FirmwareLoad {
+                role: FirmwareRole::System,
+                data_base64: STANDARD.encode(rom),
+            })
+            .unwrap();
+        firmware
+            .replace(remote::FirmwareLoad {
+                role: FirmwareRole::Disk2,
+                data_base64: STANDARD.encode([0x5a; 0x100]),
+            })
+            .unwrap();
+        let mut slots = [None; 8];
+        slots[6] = Some(CardKind::DiskController);
+        let disks = std::array::from_fn(|_| None);
+        for _ in 0..2 {
+            let mut machine = build_machine(&firmware, &slots, &disks, |kind| {
+                try_build_card(kind, &SerialConfig::default(), &firmware)
+            })
+            .unwrap();
+            assert_eq!(machine.peek(0x800), Some(0));
+            for _ in 0..9 {
+                machine.step_cycle();
+            }
+            assert_eq!(machine.cpu().registers().a(), 0x42);
+            assert_eq!(machine.peek(0xc600), Some(0x5a));
+            machine.load_ram_direct(0x800, &[0xff]).unwrap();
+        }
     }
 }

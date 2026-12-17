@@ -20,3 +20,8 @@ clap = { version = "4", features = ["derive"] }
 serialport = "4"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
+grok-dbg = { path = "../../grok-dbg" }
+base64 = "0.22"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -9,10 +9,13 @@ use grok_6502::{
     disassembler::Disassembler,
 };
 use grok_apple2_core::{Apple2, settings};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum StepKind {
     Cycle,
     Instruction,
@@ -22,7 +25,8 @@ pub enum StepKind {
     Vbl,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     User,
     StepComplete(StepKind),
@@ -32,7 +36,8 @@ pub enum StopReason {
     PowerCycle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExecutionState {
     Running,
     Stepping(StepKind),
@@ -150,14 +155,15 @@ impl fmt::Display for DebugError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemorySpace {
     Mapped,
     Ram,
     Rom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RegisterSnapshot {
     pub pc: u16,
     pub s: u8,
@@ -167,14 +173,15 @@ pub struct RegisterSnapshot {
     pub p: u8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CpuState {
     Run,
     Reset,
     Halt,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct BusSnapshot {
     pub address: u16,
     pub data: u8,
@@ -187,7 +194,8 @@ pub struct BusSnapshot {
     pub so: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     Next,
     Current,
@@ -197,7 +205,7 @@ pub enum PreviewKind {
 }
 
 /// A CPU-mapped instruction row; decoded text is absent if any instruction byte is unreadable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CodeRow {
     pub address: u16,
     pub bytes: Vec<Option<u8>>,
@@ -208,7 +216,7 @@ pub(crate) fn byte_text(byte: Option<u8>) -> String {
     byte.map_or_else(|| "??".to_owned(), |byte| format!("{byte:02X}"))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct DebugSnapshot {
     pub execution: ExecutionState,
     pub total_cycles: u64,
@@ -417,6 +425,14 @@ impl DebugController {
     /// Advance at most one frame's worth of cycles, never rendering.
     /// Unfinished steps yield at frame boundaries and remain cancellable.
     pub fn advance(&mut self, machine: &mut Apple2<'_>) -> AdvanceResult {
+        self.advance_with(machine, |_| {})
+    }
+
+    pub fn advance_with(
+        &mut self,
+        machine: &mut Apple2<'_>,
+        mut before_cycle: impl FnMut(&mut Apple2<'_>),
+    ) -> AdvanceResult {
         let mut result = AdvanceResult::default();
         if self.is_paused() {
             return result;
@@ -443,6 +459,7 @@ impl DebugController {
             .then(|| machine.video().timing(machine.frame_cycle()));
             self.skip_breakpoint = None;
             let cpu_was_running = machine.cpu().state() == State::Run;
+            before_cycle(machine);
             result.frame_complete = machine.step_cycle();
             result.cycles += 1;
             self.total_cycles += 1;
@@ -505,11 +522,11 @@ impl DebugController {
         machine: &Apple2<'_>,
         space: MemorySpace,
         start: u16,
-        count: u16,
+        count: u32,
     ) -> Vec<Option<u8>> {
         (0..count)
             .map(|offset| {
-                let address = start.wrapping_add(offset);
+                let address = start.wrapping_add(offset as u16);
                 match space {
                     MemorySpace::Mapped => machine.peek(address),
                     MemorySpace::Ram => machine.ram().peek(address),

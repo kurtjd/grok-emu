@@ -6,6 +6,7 @@ mod debug_ui;
 mod debugger;
 mod gui;
 mod input;
+mod remote;
 mod serial;
 mod video;
 
@@ -21,6 +22,7 @@ const TOOLBAR_HEIGHT: f32 = 28.0;
 
 fn main() -> eframe::Result {
     let cli = Cli::parse();
+    let debug = cli.debug_server().unwrap_or_else(|error| error.exit());
     let (slots, serial) = cli.peripherals().unwrap_or_else(|error| error.exit());
     let binary = cli
         .read_binary()
@@ -38,6 +40,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, binary, slots, serial)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, binary, slots, serial, debug)?))),
     )
 }
