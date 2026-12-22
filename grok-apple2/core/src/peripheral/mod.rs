@@ -1,3 +1,4 @@
+#[cfg(feature = "std")]
 pub mod disk;
 pub mod language;
 pub mod serial;

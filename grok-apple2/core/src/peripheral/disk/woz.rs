@@ -77,7 +77,6 @@ impl WozImage {
             }
 
             if i % 4 == 0 && map != (i / 4) as u8 {
-                println!("Map: {map}, {}", i / 4);
                 return Err("This WOZ image uses unsupported track mapping.");
             } else if i % 2 == 0 && i % 4 != 0 && map != 0xFF {
                 return Err("This WOZ image utilizes odd tracks which is not supported.");
@@ -92,7 +91,7 @@ impl WozImage {
             let offset = buf_pntr + (i * 8);
             let block_addr = get_bytes_2(file_buf, offset) as usize * 512;
             let bit_count = get_bytes_4(file_buf, offset + 4);
-            let byte_count = (bit_count as f32 / 8.0).ceil() as usize;
+            let byte_count = bit_count.div_ceil(8) as usize;
             let mut data: Vec<u8> = Vec::new();
 
             for j in 0..byte_count {
