@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 grok-apple2-core = { path = "../core", features = ["std"] }
-grok-6502 = { path = "../../grok-6502" }
+grok-6502 = { path = "../../grok-6502", features = ["std"] }
 eframe = { version = "0.35", default-features = false, features = [
     "glow",
     "wayland",
