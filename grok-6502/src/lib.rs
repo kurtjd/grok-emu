@@ -1,6 +1,8 @@
 //! MOS 6502 emulator.
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
 
 pub mod bus;
+#[cfg(feature = "std")]
 pub mod disassembler;
 mod dispatch;
 mod instructions;
